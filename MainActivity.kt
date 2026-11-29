@@ -58,7 +58,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var saturationLabel: TextView
     private lateinit var zoomLabel: TextView
     private lateinit var focusStatus: TextView
-    private lateinit var resolutionButton: Button
     private lateinit var resolutionLabel: TextView
     private lateinit var focusMarkerLayer: FrameLayout
     private var imageCapture: ImageCapture? = null
@@ -66,10 +65,8 @@ class MainActivity : AppCompatActivity() {
     private var cameraProvider: ProcessCameraProvider? = null
     private var isFrontCamera = false
     private var currentZoom = 1f
-    private var useHighestResolution = true
     // Start close to the unprocessed camera image; the optional slider adds strength.
     private var saturation = 1f
-    private var highlightReduction = 0f
     private var lastPhoto: Uri? = null
     private var previewWarningShown = false
     private var wideAfRequested = false
@@ -84,8 +81,7 @@ class MainActivity : AppCompatActivity() {
         val contrast: Float,
         val redWarmth: Float,
         val greenWarmth: Float,
-        val blueWarmth: Float,
-        val highlightReduction: Float
+        val blueWarmth: Float
     )
 
     private val selectedModes = mutableSetOf(Mode.NATURAL)
@@ -213,23 +209,21 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
         }
-        resolutionButton = smallButton("Resolución: Alta") { 
-            useHighestResolution = !useHighestResolution
-            resolutionButton.text = if (useHighestResolution) "Resolución: Alta" else "Resolución: Auto"
-            bindCamera()
-        }.apply {
-            textSize = 12f
-            contentDescription = "Alternar entre resolución automática y la mayor resolución que admita la cámara"
+        val resolutionTitle = TextView(this).apply {
+            text = "Resolución más alta que admite la cámara"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            gravity = Gravity.CENTER
         }
-        resolutionRow.addView(resolutionButton, LinearLayout.LayoutParams(-1, dp(36)))
+        resolutionRow.addView(resolutionTitle, LinearLayout.LayoutParams(-1, dp(26)))
         resolutionLabel = TextView(this).apply {
-            text = "Salida real: consultando cámara…"
+            text = "Resolución de salida: consultando cámara…"
             setTextColor(Color.WHITE)
             textSize = 12f
             gravity = Gravity.CENTER
         }
         resolutionRow.addView(resolutionLabel, LinearLayout.LayoutParams(-1, dp(22)))
-        drawer.addView(resolutionRow, LinearLayout.LayoutParams(-1, dp(60)))
+        drawer.addView(resolutionRow, LinearLayout.LayoutParams(-1, dp(50)))
 
         saturationLabel = TextView(this).apply {
             text = "Ajuste manual de saturación 100%"
@@ -244,8 +238,8 @@ class MainActivity : AppCompatActivity() {
             progress = 0
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    saturation = 1f + progress / 100f * 1.5f
-                    saturationLabel.text = "Ajuste manual de saturación $progress%"
+                    saturation = 1f + progress / 100f * 0.8f
+                    saturationLabel.text = "Saturación manual +$progress%"
                     updatePreviewEffect()
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
@@ -253,29 +247,6 @@ class MainActivity : AppCompatActivity() {
             })
         }
         drawer.addView(satBar, LinearLayout.LayoutParams(-1, dp(34)))
-
-        val highlightLabel = TextView(this).apply {
-            text = "Bajar reflejos 0%"
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            gravity = Gravity.CENTER
-        }
-        drawer.addView(highlightLabel, LinearLayout.LayoutParams(-1, dp(24)))
-
-        val highlightBar = SeekBar(this).apply {
-            max = 100
-            progress = 0
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    highlightReduction = progress / 100f
-                    highlightLabel.text = "Bajar reflejos $progress%"
-                    updatePreviewEffect()
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-            })
-        }
-        drawer.addView(highlightBar, LinearLayout.LayoutParams(-1, dp(34)))
 
         zoomLabel = TextView(this).apply {
             text = "Zoom 1.0× · máximo 2×"
@@ -419,26 +390,26 @@ class MainActivity : AppCompatActivity() {
         var blueWarmth = 0f
         when {
             Mode.NATURAL in selectedModes -> {
-                // Keep the previous Natural look as the neutral/normal baseline.
-                sat = 1.08f
-                contrast = 1.04f
+                // Neutral baseline: leave sensor colors close to their original appearance.
+                sat = 1.00f
+                contrast = 1.00f
             }
             Mode.VIVO in selectedModes -> {
-                // Gently richer color, deliberately restrained.
-                sat = 1.16f
-                contrast = 1.05f
+                // Clearly richer colors while remaining below the former oversaturated look.
+                sat = 1.28f
+                contrast = 1.06f
             }
             Mode.CINE in selectedModes -> {
-                // A touch more contrast and warm tone without a strong saturation boost.
-                sat = 1.10f
-                contrast = 1.09f
-                redWarmth = 2f
-                greenWarmth = 0.5f
-                blueWarmth = -1f
+                // Warmer, deeper image with less saturation than Vivo.
+                sat = 1.16f
+                contrast = 1.13f
+                redWarmth = 5f
+                greenWarmth = 1f
+                blueWarmth = -3f
             }
         }
         sat *= saturation
-        return ColorSettings(sat, contrast, redWarmth, greenWarmth, blueWarmth, highlightReduction)
+        return ColorSettings(sat, contrast, redWarmth, greenWarmth, blueWarmth)
     }
 
     private fun updatePreviewEffect() {
@@ -452,7 +423,6 @@ class MainActivity : AppCompatActivity() {
                 shader.setFloatUniform("redWarmth", settings.redWarmth / 255f)
                 shader.setFloatUniform("greenWarmth", settings.greenWarmth / 255f)
                 shader.setFloatUniform("blueWarmth", settings.blueWarmth / 255f)
-                shader.setFloatUniform("highlightReduction", settings.highlightReduction)
                 val target = previewEffectTarget()
                 target.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "input"))
                 target.invalidate()
@@ -461,15 +431,12 @@ class MainActivity : AppCompatActivity() {
             } catch (error: Exception) {
                 // Keep the live image usable if this GPU/OS cannot compile the runtime shader.
                 applyPreviewColorMatrix(settings)
-                warnPreviewOnce("Vista previa en modo compatible; los reflejos pueden diferir. La foto conserva el ajuste completo.")
+                warnPreviewOnce("Vista previa en modo compatible; el aspecto puede variar ligeramente.")
                 return
             }
         }
         if (Build.VERSION.SDK_INT >= 31) {
             applyPreviewColorMatrix(settings)
-            if (settings.highlightReduction > 0f) {
-                warnPreviewOnce("En esta versión de Android, bajar reflejos se aplica al guardar; el resto se previsualiza.")
-            }
         } else {
             // RenderEffect does not exist before API 31; leave the camera view untouched.
             warnPreviewOnce("Android no permite estos ajustes en vista previa; la foto sí se procesa al tomarla.")
@@ -552,16 +519,14 @@ class MainActivity : AppCompatActivity() {
             val captureBuilder = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .setTargetRotation(previewView.display.rotation)
-            if (useHighestResolution) {
-                // CameraX chooses the highest size advertised as supported by this camera/use case.
-                captureBuilder.setResolutionSelector(
-                    androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
-                        .setResolutionStrategy(
-                            androidx.camera.core.resolutionselector.ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY
-                        )
-                        .build()
-                )
-            }
+            // Ask CameraX for the highest resolution supported by this camera/use case.
+            captureBuilder.setResolutionSelector(
+                androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        androidx.camera.core.resolutionselector.ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY
+                    )
+                    .build()
+            )
             imageCapture = captureBuilder.build()
             provider.unbindAll()
             camera = provider.bindToLifecycle(this, selector, preview, imageCapture)
@@ -615,7 +580,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             "Salida real: tamaño no informado por CameraX"
         }
-        resolutionButton.text = if (useHighestResolution) "Resolución: Alta (máxima admitida)" else "Resolución: Auto"
     }
 
     private fun updateFocusStatus(message: String? = null) {
@@ -830,17 +794,9 @@ class MainActivity : AppCompatActivity() {
                 val ng = (gray + (g - gray) * sat) * contrast + contrastOffset + settings.greenWarmth
                 var nb = (gray + (b - gray) * sat) * contrast + contrastOffset + settings.blueWarmth
 
-                // Reduce only strong highlights; midtones and shadows stay nearly unchanged.
-                val peak = (0.2126f * nr + 0.7152f * ng + 0.0722f * nb).coerceIn(0f, 255f)
-                val highlightMask = ((peak - 150f) / 95f).coerceIn(0f, 1f)
-                val smoothMask = highlightMask * highlightMask * (3f - 2f * highlightMask)
-                val compressedPeak = peak -
-                    (peak - 178f).coerceAtLeast(0f) * settings.highlightReduction * smoothMask * 0.78f
-                val scale = if (peak > 0.01f) compressedPeak / peak else 1f
-
-                val adjustedRed = (nr * scale).toInt().coerceIn(0, 255)
-                val adjustedGreen = (ng * scale).toInt().coerceIn(0, 255)
-                val adjustedBlue = (nb * scale).toInt().coerceIn(0, 255)
+                val adjustedRed = nr.toInt().coerceIn(0, 255)
+                val adjustedGreen = ng.toInt().coerceIn(0, 255)
+                val adjustedBlue = nb.toInt().coerceIn(0, 255)
 
                 row[x] = Color.argb(
                     Color.alpha(color),
@@ -906,7 +862,6 @@ class MainActivity : AppCompatActivity() {
             uniform float redWarmth;
             uniform float greenWarmth;
             uniform float blueWarmth;
-            uniform float highlightReduction;
 
             half4 main(float2 p) {
                 half4 color = input.eval(p);
@@ -915,12 +870,6 @@ class MainActivity : AppCompatActivity() {
                 rgb = float3(gray) + (rgb - float3(gray)) * saturation;
                 rgb = (rgb - float3(0.5)) * contrast + float3(0.5);
                 rgb += float3(redWarmth, greenWarmth, blueWarmth);
-                float peak = clamp(dot(rgb, float3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-                float highlightMask = clamp((peak - (150.0 / 255.0)) / (95.0 / 255.0), 0.0, 1.0);
-                float smoothMask = highlightMask * highlightMask * (3.0 - 2.0 * highlightMask);
-                float compressedPeak = peak - max(peak - (178.0 / 255.0), 0.0) * highlightReduction * smoothMask * 0.78;
-                float scale = peak > (0.01 / 255.0) ? compressedPeak / peak : 1.0;
-                rgb *= scale;
                 return half4(clamp(rgb, 0.0, 1.0), color.a);
             }
         """
