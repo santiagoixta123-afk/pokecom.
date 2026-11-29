@@ -17,7 +17,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: 15859902
+      - name: Install Android SDK 35
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
       - name: Extract and apply current Project 2 activity
         run: |
           test -f 'PokeCam-Codigo-Android (1).zip'
@@ -31,7 +37,13 @@ jobs:
           p = Path('source/PokeCam/app/build.gradle.kts')
           s = p.read_text()
           if 'compileOptions {' not in s:
-              s = s.replace('android {\n', 'android {\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }\n', 1)
+              block = '''    compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+          '''
+              s = s.replace('android {\n', 'android {\n' + block, 1)
               p.write_text(s)
           PY
       - name: Build debug APK
