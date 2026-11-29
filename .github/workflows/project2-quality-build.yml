@@ -81,7 +81,7 @@ jobs:
         run: |
           apk='source/PokeCam/app/build/outputs/apk/debug/app-debug.apk'
           test -f "$apk"
-          aapt dump badging "$apk" | grep -q "package: name='com.sandtrux.pokecam'"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | grep -q "package: name='com.sandtrux.pokecam'"
           mkdir -p apkcheck
           unzip -q "$apk" 'classes*.dex' -d apkcheck
           ! grep -a -qiE 'FocusStack|Todo enfocado|fuseBySharpness|processFocusStack|firstStackJpeg' apkcheck/classes*.dex
