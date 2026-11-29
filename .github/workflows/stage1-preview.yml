@@ -1,0 +1,93 @@
+name: PokeCam Project 2 — Stage 1 live preview
+
+on:
+  push:
+    branches: [stage1-live-preview]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Stage 1 branch
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK 35
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Verify source baseline and clean Stage 1 scope
+        run: |
+          echo 'b8c5ba6707f5389c4dd0cf047340e821ef9ee29fda8b4c5f068bd80912fefab0  PokeCam-Project2-source-stage1.zip' | sha256sum -c -
+          unzip -q PokeCam-Project2-source-stage1.zip -d source
+          test -f source/PokeCam/gradlew
+          SRC=source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt
+          grep -Fq 'Preview.Builder()' "$SRC"
+          grep -Fq 'CameraSelector.DEFAULT_BACK_CAMERA' "$SRC"
+          grep -Fq 'ActivityResultContracts.RequestPermission()' "$SRC"
+          ! grep -Eq 'ImageCapture|RuntimeShader|RenderEffect|moon|HDR|zoom' "$SRC"
+          ! grep -Fq 'android.permission.INTERNET' source/PokeCam/app/src/main/AndroidManifest.xml
+          chmod +x source/PokeCam/gradlew
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --no-daemon
+        working-directory: source/PokeCam
+
+      - name: Verify APK package, permission, and debug signature
+        run: |
+          APK="source/PokeCam/app/build/outputs/apk/debug/app-debug.apk"
+          OUT="source/PokeCam/app/build/outputs/apk/debug"
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | tee "$OUT/apk-badging.txt"
+          grep -Fq "package: name='com.sandtrux.pokecam.diagnostic'" "$OUT/apk-badging.txt"
+          grep -Fq "application-label:'PokeCam Preview'" "$OUT/apk-badging.txt"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions "$APK" | tee "$OUT/permissions.txt"
+          grep -Fq 'android.permission.CAMERA' "$OUT/permissions.txt"
+          if grep -Fq 'android.permission.INTERNET' "$OUT/permissions.txt"; then echo 'Unexpected INTERNET permission'; exit 1; fi
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK" | tee "$OUT/apk-signature.txt"
+          sha256sum "$APK" | tee "$OUT/SHA256SUMS.txt"
+          printf '%s\n' 'Source baseline: 2b8161af914ee52fb09320bb105c11303b780630' 'Application ID: com.sandtrux.pokecam.diagnostic' 'App label: PokeCam Preview' 'Build type: Android debug APK (debug-signed)' 'Contains: CameraX rear-camera live Preview only' 'Physical device camera test: not performed' 'Play Protect behavior: not tested' > "$OUT/build-metadata.txt"
+          cat > "$OUT/RELEASE-NOTES.md" <<'NOTES'
+          PokeCam Project 2 — Stage 1: rear-camera live preview only.
+
+          This is a debug-signed diagnostic APK, not tested on a physical phone. If Google Play Protect labels it harmful, do not install it or disable Play Protect. Request a Google Play Protect review.
+          NOTES
+
+      - name: Upload APK and verification records
+        uses: actions/upload-artifact@v4
+        with:
+          name: PokeCam-Stage1-live-preview
+          path: |
+            source/PokeCam/app/build/outputs/apk/debug/app-debug.apk
+            source/PokeCam/app/build/outputs/apk/debug/SHA256SUMS.txt
+            source/PokeCam/app/build/outputs/apk/debug/apk-signature.txt
+            source/PokeCam/app/build/outputs/apk/debug/permissions.txt
+            source/PokeCam/app/build/outputs/apk/debug/apk-badging.txt
+            source/PokeCam/app/build/outputs/apk/debug/build-metadata.txt
+          if-no-files-found: error
+
+      - name: Publish diagnostic APK release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="pokecam-stage1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" \
+            source/PokeCam/app/build/outputs/apk/debug/app-debug.apk \
+            source/PokeCam/app/build/outputs/apk/debug/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "PokeCam Stage 1 diagnostic build ${GITHUB_RUN_NUMBER}" \
+            --notes-file source/PokeCam/app/build/outputs/apk/debug/RELEASE-NOTES.md \
+            --prerelease
