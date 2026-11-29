@@ -605,6 +605,7 @@ jobs:
                           isFrontCamera = false
                           bindCamera()
                       }
+                      updateFlipButtonAccessibility()
                       if (moonMode) {
                           moonNotice.text =
                               "Luna: usa solo zoom y compensación EV disponibles en esta cámara. No crea cráteres ni detalle; el resultado depende del sensor, lente, enfoque y atmósfera."
