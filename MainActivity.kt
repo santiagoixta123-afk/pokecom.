@@ -4,10 +4,6 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -15,14 +11,12 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.view.MotionEvent
+import android.view.GestureDetector
 import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.View
@@ -54,7 +48,6 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.min
-import kotlin.math.sqrt
 
 class MainActivity : AppCompatActivity() {
     private lateinit var previewView: PreviewView
@@ -64,8 +57,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var shutterOverlay: View
     private lateinit var saturationLabel: TextView
     private lateinit var zoomLabel: TextView
-    private lateinit var focusStackButton: Button
-    private lateinit var focusStackStatus: TextView
+    private lateinit var focusStatus: TextView
+    private lateinit var focusMarkerLayer: FrameLayout
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
     private var cameraProvider: ProcessCameraProvider? = null
@@ -76,37 +69,8 @@ class MainActivity : AppCompatActivity() {
     private var highlightReduction = 0f
     private var lastPhoto: Uri? = null
     private var previewWarningShown = false
-    private var focusStackEnabled = false
-    private var focusStackStep = FocusStackStep.OFF
-    private var firstStackJpeg: ByteArray? = null
-    private var firstStackRotation = 0
-    private var focusStackSettings: ColorSettings? = null
-    private val processingExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-    private val motionHandler = Handler(Looper.getMainLooper())
-    private var sensorManager: SensorManager? = null
-    private var linearAccelerationSensor: Sensor? = null
-    private var accelerometerSensor: Sensor? = null
-    private var gyroscopeSensor: Sensor? = null
-    private var motionSensorsRegistered = false
-    private var hasLinearAccelerationSample = false
-    private var hasAccelerometerSample = false
-    private var hasGyroscopeSample = false
-    private var linearAccelerationMagnitude = Float.MAX_VALUE
-    private var gyroscopeMagnitude = Float.MAX_VALUE
-    private var accelerometerMagnitude = Float.MAX_VALUE
-    private var linearAccelerationAtMs = 0L
-    private var accelerometerAtMs = 0L
-    private var gyroscopeAtMs = 0L
-    private val gravityEstimate = FloatArray(3)
-    private var gravityInitialized = false
-    private var settleStableSinceMs = 0L
-    private var settleStartedAtMs = 0L
-    private var settleRunnable: Runnable? = null
-
-    private enum class FocusStackStep { OFF, WAIT_FAR, FOCUSING_FAR, WAIT_NEAR, FOCUSING_NEAR, PROCESSING }
-    private data class Alignment(val x: Int, val y: Int, val confidence: Float, val localMatches: Int)
-    private data class Match(val x: Int, val y: Int, val score: Float, val margin: Float)
-    private class UnsafeStackMovementException(message: String) : Exception(message)
+    private var wideAfRequested = false
+    private data class FocusPoint(val x: Float, val y: Float)
 
     private enum class Mode(val label: String) {
         NATURAL("Natural"), SATURADO("Saturado"), CALIDO("Cálido")
@@ -134,10 +98,6 @@ class MainActivity : AppCompatActivity() {
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
         cameraExecutor = Executors.newSingleThreadExecutor()
-        sensorManager = getSystemService(SENSOR_SERVICE) as? SensorManager
-        linearAccelerationSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
-        accelerometerSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        gyroscopeSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         buildInterface()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera()
@@ -153,6 +113,8 @@ class MainActivity : AppCompatActivity() {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
         root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
+        focusMarkerLayer = FrameLayout(this).apply { isClickable = false; isFocusable = false }
+        root.addView(focusMarkerLayer, FrameLayout.LayoutParams(-1, -1))
 
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -176,7 +138,7 @@ class MainActivity : AppCompatActivity() {
             setMargins(dp(12), dp(10), dp(12), 0)
         })
 
-        // Essential controls stay visible; no drawer or swipe is needed for EV or focus stack.
+        // Essential controls stay visible; the focus selector never changes shutter behavior.
         val quickControls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -187,24 +149,18 @@ class MainActivity : AppCompatActivity() {
             contentDescription = "Bajar exposición un paso"
             minHeight = dp(48)
         }
-        focusStackButton = smallButton("Todo enfocado") { toggleFocusStack() }.apply {
-            contentDescription = "Activar modo Todo enfocado: combina dos fotos con enfoque lejano y cercano"
-            minHeight = dp(48)
-            textSize = 12f
-        }
         val evUp = smallButton("EV +") { changeExposure(1) }.apply {
             contentDescription = "Subir exposición un paso"
             minHeight = dp(48)
         }
         quickControls.addView(evDown, LinearLayout.LayoutParams(0, dp(48), 0.8f).apply { setMargins(dp(2), 0, dp(2), 0) })
-        quickControls.addView(focusStackButton, LinearLayout.LayoutParams(0, dp(48), 1.4f).apply { setMargins(dp(2), 0, dp(2), 0) })
         quickControls.addView(evUp, LinearLayout.LayoutParams(0, dp(48), 0.8f).apply { setMargins(dp(2), 0, dp(2), 0) })
         root.addView(quickControls, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
             setMargins(dp(12), dp(68), dp(12), 0)
         })
 
-        focusStackStatus = TextView(this).apply {
-            text = "Toca la vista previa para enfocar"
+        focusStatus = TextView(this).apply {
+            text = "Un toque: enfoca ese punto. Doble toque: AF amplio (mejor esfuerzo). Después, una sola foto."
             setTextColor(Color.WHITE)
             textSize = 12f
             gravity = Gravity.CENTER
@@ -212,15 +168,21 @@ class MainActivity : AppCompatActivity() {
             background = rounded(0x990C0D10.toInt(), 18)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        root.addView(focusStackStatus, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
-            setMargins(dp(22), dp(124), dp(22), 0)
+        root.addView(focusStatus, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
+            setMargins(dp(18), dp(124), dp(18), 0)
         })
-        previewView.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_UP) {
-                handlePreviewTap(event.x, event.y)
-                true
-            } else true
-        }
+        val focusGestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                handleSingleTap(e.x, e.y)
+                return true
+            }
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                activateWideAutofocus()
+                return true
+            }
+        })
+        previewView.setOnTouchListener { _, event -> focusGestures.onTouchEvent(event); true }
 
         drawer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -379,7 +341,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(shutterOverlay, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         updateModeButtons()
-        updateFocusStackUi()
+        updateFocusStatus()
         updatePreviewEffect()
     }
 
@@ -598,327 +560,95 @@ class MainActivity : AppCompatActivity() {
     }
 
 
-    private fun toggleFocusStack() {
-        if (focusStackStep == FocusStackStep.PROCESSING) {
-            Toast.makeText(this, "Estoy combinando las dos tomas; espera un momento.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        focusStackEnabled = !focusStackEnabled
-        firstStackJpeg = null
-        focusStackSettings = null
-        focusStackStep = if (focusStackEnabled) FocusStackStep.WAIT_FAR else FocusStackStep.OFF
-        drawer.visibility = View.GONE
-        updateFocusStackUi()
+    private fun updateFocusStatus(message: String? = null) {
+        if (!::focusStatus.isInitialized) return
+        focusStatus.text = message ?: if (wideAfRequested)
+            "AF amplio solicitado (mejor esfuerzo). No cambia EV ni brillo; pulsa el disparador para una sola foto."
+        else "Un toque enfoca ese punto. Doble toque solicita AF amplio (mejor esfuerzo). El disparador toma una sola foto."
+        focusStatus.contentDescription = focusStatus.text.toString()
     }
 
-    private fun updateFocusStackUi(message: String? = null) {
-        if (!::focusStackButton.isInitialized) return
-        focusStackButton.text = if (focusStackEnabled) "Todo enfocado · ON" else "Todo enfocado"
-        focusStackButton.background = rounded(
-            if (focusStackEnabled) 0xFFB77724.toInt() else 0xCC303238.toInt(), 18
-        )
-        focusStackButton.contentDescription = if (focusStackEnabled)
-            "Desactivar modo Todo enfocado" else
-            "Activar modo Todo enfocado: combina dos fotos con enfoque lejano y cercano"
-        focusStackStatus.text = message ?: when (focusStackStep) {
-            FocusStackStep.OFF -> "Toca la vista previa para enfocar"
-            FocusStackStep.WAIT_FAR -> "Mantén el encuadre · 1/2 toca un objeto lejano con textura"
-            FocusStackStep.FOCUSING_FAR -> "Enfocando el objeto lejano…"
-            FocusStackStep.WAIT_NEAR -> "Sin mover el encuadre · 2/2 toca un objeto cercano con textura"
-            FocusStackStep.FOCUSING_NEAR -> "Enfocando el objeto cercano…"
-            FocusStackStep.PROCESSING -> "Alineando y combinando las dos fotos…"
+    private fun showFocusMarker(point: FocusPoint) {
+        focusMarkerLayer.removeAllViews()
+        val marker = TextView(this).apply {
+            text = "•"
+            textSize = 34f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = rounded(0xCC1D8FE1.toInt(), 24)
+            elevation = dp(6).toFloat()
+            contentDescription = "Punto de enfoque seleccionado"
         }
-        focusStackStatus.contentDescription = focusStackStatus.text.toString()
-    }
-
-    private fun handlePreviewTap(x: Float, y: Float) {
-        when (focusStackStep) {
-            FocusStackStep.WAIT_FAR -> focusAndCaptureStackPoint(x, y, far = true)
-            FocusStackStep.WAIT_NEAR -> focusAndCaptureStackPoint(x, y, far = false)
-            FocusStackStep.FOCUSING_FAR, FocusStackStep.FOCUSING_NEAR, FocusStackStep.PROCESSING -> Unit
-            FocusStackStep.OFF -> focusForNormalPhoto(x, y)
-        }
-    }
-
-    private fun focusForNormalPhoto(x: Float, y: Float) {
-        val active = camera ?: return
-        try {
-            val point = previewView.meteringPointFactory.createPoint(x, y)
-            val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
-                .setAutoCancelDuration(3, TimeUnit.SECONDS).build()
-            active.cameraControl.startFocusAndMetering(action)
-        } catch (_: Exception) {
-            // Some camera implementations do not expose tappable AF regions; the default AF remains available.
-        }
-    }
-
-    private fun focusAndCaptureStackPoint(x: Float, y: Float, far: Boolean) {
-        val expected = if (far) FocusStackStep.WAIT_FAR else FocusStackStep.WAIT_NEAR
-        if (focusStackStep != expected) return
-        val focusingStep = if (far) FocusStackStep.FOCUSING_FAR else FocusStackStep.FOCUSING_NEAR
-        focusStackStep = focusingStep
-        updateFocusStackUi()
-        val active = camera
-        if (active == null) {
-            focusStackStep = expected
-            updateFocusStackUi("La cámara aún no está lista; vuelve a tocar el punto.")
-            return
-        }
-        try {
-            val point = previewView.meteringPointFactory.createPoint(x, y)
-            val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
-                .setAutoCancelDuration(3, TimeUnit.SECONDS).build()
-            val future = active.cameraControl.startFocusAndMetering(action)
-            future.addListener({
-                if (focusStackStep != focusingStep) return@addListener
-                val focusSucceeded = try { future.get().isFocusSuccessful } catch (_: Exception) { false }
-                if (!focusSucceeded) {
-                    Toast.makeText(this, "El teléfono no confirmó el enfoque en ese punto; intentaré capturar con su AF disponible.", Toast.LENGTH_LONG).show()
-                }
-                awaitDeviceSettle(far, focusingStep)
-            }, ContextCompat.getMainExecutor(this))
-        } catch (_: Exception) {
-            // Unsupported AF metering is handled gracefully: capture using the camera's current/default focus.
-            Toast.makeText(this, "Este teléfono no permite elegir ese punto de enfoque; usaré el enfoque disponible.", Toast.LENGTH_LONG).show()
-            awaitDeviceSettle(far, focusingStep)
-        }
-    }
-
-    /** Still-capture settling gate only; it is not optical stabilization or video EIS. */
-    private fun awaitDeviceSettle(far: Boolean, focusingStep: FocusStackStep) {
-        settleRunnable?.let(motionHandler::removeCallbacks)
-        settleStartedAtMs = SystemClock.elapsedRealtime()
-        settleStableSinceMs = 0L
-        updateFocusStackUi("Enfoque listo · mantén el teléfono quieto…")
-        val hasAnyMotionSensor = linearAccelerationSensor != null || accelerometerSensor != null || gyroscopeSensor != null
-        if (!hasAnyMotionSensor) {
-            val fallback = Runnable {
-                settleRunnable = null
-                if (focusStackStep == focusingStep) captureFocusStackFrame(far)
-            }
-            settleRunnable = fallback
-            motionHandler.postDelayed(fallback, SENSOR_FALLBACK_SETTLE_MS)
-            return
-        }
-        val check = object : Runnable {
-            override fun run() {
-                if (focusStackStep != focusingStep) return
-                val now = SystemClock.elapsedRealtime()
-                val accStable = when {
-                    linearAccelerationSensor != null -> hasLinearAccelerationSample && now - linearAccelerationAtMs <= SENSOR_FRESH_MS && linearAccelerationMagnitude <= LINEAR_ACCEL_STABLE_MPS2
-                    accelerometerSensor != null -> hasAccelerometerSample && now - accelerometerAtMs <= SENSOR_FRESH_MS && accelerometerMagnitude <= LINEAR_ACCEL_STABLE_MPS2
-                    else -> true
-                }
-                val gyroStable = gyroscopeSensor == null ||
-                    (hasGyroscopeSample && now - gyroscopeAtMs <= SENSOR_FRESH_MS && gyroscopeMagnitude <= GYRO_STABLE_RAD_S)
-                if (accStable && gyroStable) {
-                    if (settleStableSinceMs == 0L) settleStableSinceMs = now
-                    if (now - settleStableSinceMs >= STABLE_WINDOW_MS) {
-                        settleRunnable = null
-                        captureFocusStackFrame(far)
-                        return
-                    }
-                } else {
-                    settleStableSinceMs = 0L
-                }
-                if (now - settleStartedAtMs >= SETTLE_TIMEOUT_MS) {
-                    settleRunnable = null
-                    focusStackStep = if (far) FocusStackStep.WAIT_FAR else FocusStackStep.WAIT_NEAR
-                    updateFocusStackUi("Detecté movimiento. Apoya el teléfono, conserva el encuadre y vuelve a tocar el punto.")
-                    return
-                }
-                motionHandler.postDelayed(this, SETTLE_POLL_MS)
-            }
-        }
-        settleRunnable = check
-        motionHandler.post(check)
-    }
-
-    private val motionSensorListener = object : SensorEventListener {
-        override fun onSensorChanged(event: SensorEvent) {
-            val now = SystemClock.elapsedRealtime()
-            when (event.sensor.type) {
-                Sensor.TYPE_LINEAR_ACCELERATION -> {
-                    linearAccelerationMagnitude = vectorMagnitude(event.values)
-                    linearAccelerationAtMs = now
-                    hasLinearAccelerationSample = true
-                }
-                Sensor.TYPE_ACCELEROMETER -> {
-                    if (!gravityInitialized) {
-                        for (i in 0..2) gravityEstimate[i] = event.values[i]
-                        gravityInitialized = true
-                        accelerometerMagnitude = 0f
-                    } else {
-                        val linear = FloatArray(3)
-                        for (i in 0..2) {
-                            gravityEstimate[i] = 0.88f * gravityEstimate[i] + 0.12f * event.values[i]
-                            linear[i] = event.values[i] - gravityEstimate[i]
-                        }
-                        accelerometerMagnitude = vectorMagnitude(linear)
-                    }
-                    accelerometerAtMs = now
-                    hasAccelerometerSample = true
-                }
-                Sensor.TYPE_GYROSCOPE -> {
-                    gyroscopeMagnitude = vectorMagnitude(event.values)
-                    gyroscopeAtMs = now
-                    hasGyroscopeSample = true
-                }
-            }
-            val accelMoving = when {
-                linearAccelerationSensor != null -> hasLinearAccelerationSample && linearAccelerationMagnitude > LINEAR_ACCEL_STABLE_MPS2
-                accelerometerSensor != null -> hasAccelerometerSample && accelerometerMagnitude > LINEAR_ACCEL_STABLE_MPS2
-                else -> false
-            }
-            val gyroMoving = gyroscopeSensor != null && hasGyroscopeSample && gyroscopeMagnitude > GYRO_STABLE_RAD_S
-            if ((accelMoving || gyroMoving) &&
-                (focusStackStep == FocusStackStep.FOCUSING_FAR || focusStackStep == FocusStackStep.FOCUSING_NEAR)) {
-                settleStableSinceMs = 0L
-            }
-        }
-        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
-    }
-
-    private fun vectorMagnitude(values: FloatArray): Float =
-        if (values.size < 3) Float.MAX_VALUE else sqrt(values[0] * values[0] + values[1] * values[1] + values[2] * values[2])
-
-    private fun registerMotionSensors() {
-        if (motionSensorsRegistered) return
-        val manager = sensorManager ?: return
-        var registered = false
-        linearAccelerationSensor?.let { registered = manager.registerListener(motionSensorListener, it, SensorManager.SENSOR_DELAY_GAME) || registered }
-        accelerometerSensor?.takeIf { linearAccelerationSensor == null }?.let { registered = manager.registerListener(motionSensorListener, it, SensorManager.SENSOR_DELAY_GAME) || registered }
-        gyroscopeSensor?.let { registered = manager.registerListener(motionSensorListener, it, SensorManager.SENSOR_DELAY_GAME) || registered }
-        motionSensorsRegistered = registered
-    }
-
-    private fun unregisterMotionSensors() {
-        if (motionSensorsRegistered) sensorManager?.unregisterListener(motionSensorListener)
-        motionSensorsRegistered = false
-        settleRunnable?.let(motionHandler::removeCallbacks)
-        settleRunnable = null
-        if (focusStackStep == FocusStackStep.FOCUSING_FAR || focusStackStep == FocusStackStep.FOCUSING_NEAR) {
-            focusStackStep = if (focusStackStep == FocusStackStep.FOCUSING_FAR) FocusStackStep.WAIT_FAR else FocusStackStep.WAIT_NEAR
-            if (::focusStackStatus.isInitialized) updateFocusStackUi("Pausa de cámara. Vuelve a tocar el mismo plano para continuar.")
-        }
-    }
-
-    private fun captureFocusStackFrame(far: Boolean) {
-        val capture = imageCapture
-        if (capture == null) {
-            focusStackStep = if (far) FocusStackStep.WAIT_FAR else FocusStackStep.WAIT_NEAR
-            updateFocusStackUi("No se pudo iniciar la cámara; vuelve a tocar el punto.")
-            return
-        }
-        if (far) focusStackSettings = currentColorSettings()
-        flashScreen()
-        capture.takePicture(cameraExecutor, object : ImageCapture.OnImageCapturedCallback() {
-            override fun onCaptureSuccess(image: ImageProxy) {
-                val capturedRotation = image.imageInfo.rotationDegrees
-                val bytes: ByteArray? = try {
-                    val buffer = image.planes[0].buffer
-                    ByteArray(buffer.remaining()).also { buffer.get(it) }
-                } catch (_: Exception) { null } finally { image.close() }
-                runOnUiThread {
-                    val expected = if (far) FocusStackStep.FOCUSING_FAR else FocusStackStep.FOCUSING_NEAR
-                    if (focusStackStep != expected) return@runOnUiThread
-                    if (bytes == null) {
-                        focusStackStep = if (far) FocusStackStep.WAIT_FAR else FocusStackStep.WAIT_NEAR
-                        updateFocusStackUi("No pude leer esa toma. Toca de nuevo el objeto.")
-                        return@runOnUiThread
-                    }
-                    if (far) {
-                        firstStackJpeg = bytes
-                        firstStackRotation = capturedRotation
-                        focusStackStep = FocusStackStep.WAIT_NEAR
-                        updateFocusStackUi("Primer plano listo. Sin mover encuadre · toca un objeto cercano con textura.")
-                    } else {
-                        val first = firstStackJpeg
-                        val firstRotation = firstStackRotation
-                        val settings = focusStackSettings ?: currentColorSettings()
-                        focusStackStep = FocusStackStep.PROCESSING
-                        updateFocusStackUi()
-                        if (first == null) {
-                            focusStackStep = FocusStackStep.WAIT_FAR
-                            updateFocusStackUi("Se perdió la primera toma; vuelve a elegir el objeto lejano.")
-                        } else {
-                            processFocusStack(first, firstRotation, bytes, imageRotation = capturedRotation, settings = settings)
-                        }
-                    }
-                }
-            }
-
-            override fun onError(exception: ImageCaptureException) {
-                runOnUiThread {
-                    val expected = if (far) FocusStackStep.FOCUSING_FAR else FocusStackStep.FOCUSING_NEAR
-                    if (focusStackStep == expected) {
-                        focusStackStep = if (far) FocusStackStep.WAIT_FAR else FocusStackStep.WAIT_NEAR
-                        updateFocusStackUi("No se pudo tomar la foto; toca otra vez el punto.")
-                    }
-                }
-            }
+        val size = dp(38)
+        val left = (point.x - size / 2f).toInt().coerceIn(0, (focusMarkerLayer.width - size).coerceAtLeast(0))
+        val top = (point.y - size / 2f).toInt().coerceIn(0, (focusMarkerLayer.height - size).coerceAtLeast(0))
+        focusMarkerLayer.addView(marker, FrameLayout.LayoutParams(size, size).apply {
+            leftMargin = left
+            topMargin = top
         })
     }
 
-    private fun processFocusStack(
-        farJpeg: ByteArray, farRotation: Int,
-        nearJpeg: ByteArray, imageRotation: Int,
-        settings: ColorSettings
-    ) {
-        processingExecutor.execute {
-            var far: Bitmap? = null
-            var near: Bitmap? = null
-            var combined: Bitmap? = null
+    private fun handleSingleTap(x: Float, y: Float) {
+        val active = camera ?: run {
+            updateFocusStatus("La cámara todavía está iniciando.")
+            return
+        }
+        wideAfRequested = false
+        val point = FocusPoint(x, y)
+        showFocusMarker(point)
+        startFocusAt(active, point, isWide = false)
+    }
+
+    /** A double tap requests the camera's default centered AF region only; it is not all-distance focus. */
+    private fun activateWideAutofocus() {
+        val active = camera ?: run {
+            updateFocusStatus("La cámara todavía está iniciando.")
+            return
+        }
+        wideAfRequested = true
+        focusMarkerLayer.removeAllViews()
+        try {
+            startFocusAt(active, FocusPoint(previewView.width / 2f, previewView.height / 2f), isWide = true)
+        } catch (_: Exception) {
             try {
-                far = decodeStackImage(farJpeg, farRotation)
-                near = decodeStackImage(nearJpeg, imageRotation)
-                combined = fuseBySharpness(far, near)
-                enhance(combined, settings)
-                val uri = saveImage(combined)
-                runOnUiThread {
-                    if (uri != null) {
-                        lastPhoto = uri
-                        thumbnail.setImageURI(uri)
-                        focusStackStep = if (focusStackEnabled) FocusStackStep.WAIT_FAR else FocusStackStep.OFF
-                        firstStackJpeg = null
-                        focusStackSettings = null
-                        updateFocusStackUi(if (focusStackEnabled)
-                            "Foto combinada guardada. La nitidez depende del enfoque y la escena; puedes tomar otra o desactivar el modo."
-                        else "Foto combinada guardada en Pictures/PokeCam")
-                        Toast.makeText(this, "Foto combinada guardada en Pictures/PokeCam", Toast.LENGTH_LONG).show()
-                    } else {
-                        focusStackStep = if (focusStackEnabled) FocusStackStep.WAIT_FAR else FocusStackStep.OFF
-                        firstStackJpeg = null
-                        updateFocusStackUi("No se pudo guardar. Intenta de nuevo con dos puntos de enfoque.")
-                    }
-                }
-            } catch (movement: UnsafeStackMovementException) {
-                runOnUiThread {
-                    focusStackStep = if (focusStackEnabled) FocusStackStep.WAIT_FAR else FocusStackStep.OFF
-                    firstStackJpeg = null
-                    focusStackSettings = null
-                    updateFocusStackUi(movement.message ?: "La cámara se movió demasiado; apóyala e inténtalo de nuevo.")
-                    Toast.makeText(this, "No combiné las tomas para evitar una foto con doble contorno.", Toast.LENGTH_LONG).show()
-                }
-            } catch (_: OutOfMemoryError) {
-                runOnUiThread {
-                    focusStackStep = if (focusStackEnabled) FocusStackStep.WAIT_FAR else FocusStackStep.OFF
-                    firstStackJpeg = null
-                    updateFocusStackUi("La memoria no alcanzó para combinar; intenta con otra escena o cierra apps.")
-                    Toast.makeText(this, "No alcanzó la memoria para combinar las fotos.", Toast.LENGTH_LONG).show()
-                }
+                active.cameraControl.cancelFocusAndMetering()
+                updateFocusStatus("AF amplio no está disponible en este teléfono; restablecí el AF automático. No cambia EV ni brillo; una sola foto.")
             } catch (_: Exception) {
-                runOnUiThread {
-                    focusStackStep = if (focusStackEnabled) FocusStackStep.WAIT_FAR else FocusStackStep.OFF
-                    firstStackJpeg = null
-                    updateFocusStackUi("No se pudo combinar. Intenta de nuevo con dos puntos de enfoque.")
-                    Toast.makeText(this, "No se pudo procesar la combinación.", Toast.LENGTH_LONG).show()
-                }
-            } finally {
-                far?.recycle()
-                near?.recycle()
-                combined?.recycle()
+                updateFocusStatus("Este teléfono no admite AF amplio; el enfoque y la exposición automática actuales siguen igual. Una sola foto.")
             }
+        }
+    }
+
+    private fun startFocusAt(active: Camera, point: FocusPoint, isWide: Boolean) {
+        try {
+            val meteringPoint = previewView.meteringPointFactory.createPoint(point.x, point.y)
+            // AF only: deliberately omit AE/AWB so a focus gesture cannot change exposure or color intensity.
+            val action = FocusMeteringAction.Builder(meteringPoint, FocusMeteringAction.FLAG_AF)
+                .setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+            if (!active.cameraInfo.isFocusMeteringSupported(action)) {
+                if (isWide) {
+                    active.cameraControl.cancelFocusAndMetering()
+                    updateFocusStatus("Este teléfono no admite el AF amplio solicitado; restablecí su AF automático. EV/brillo sin cambios; una sola foto.")
+                } else {
+                    updateFocusStatus("No se admite AF en ese punto; usaré el enfoque automático disponible. EV/brillo sin cambios.")
+                }
+                return
+            }
+            val future = active.cameraControl.startFocusAndMetering(action)
+            future.addListener({
+                val succeeded = try { future.get().isFocusSuccessful } catch (_: Exception) { false }
+                val message = when {
+                    isWide && succeeded -> "AF automático centrado solicitado; no garantiza nitidez en todas las distancias. EV/brillo sin cambios; una sola foto."
+                    isWide -> "El teléfono no confirmó el AF amplio; resultado no garantizado. EV/brillo sin cambios; una sola foto."
+                    succeeded -> "Enfoque del punto solicitado. Pulsa el disparador para una sola foto."
+                    else -> "El teléfono no confirmó ese enfoque. La exposición no cambió; puedes tomar una sola foto."
+                }
+                runOnUiThread { if (!isFinishing && !isDestroyed) updateFocusStatus(message) }
+            }, ContextCompat.getMainExecutor(this))
+        } catch (_: Exception) {
+            updateFocusStatus(if (isWide)
+                "No se pudo solicitar AF amplio en este teléfono. No cambié EV/brillo; puedes tomar una sola foto con AF disponible."
+            else "No se pudo solicitar AF en ese punto. No cambié EV/brillo; puedes tomar una sola foto.")
         }
     }
 
@@ -946,236 +676,7 @@ class MainActivity : AppCompatActivity() {
         return cropped
     }
 
-    private fun decodeStackImage(jpeg: ByteArray, rotation: Int): Bitmap {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw IllegalStateException("Imagen vacía")
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_STACK_DIMENSION) sample *= 2
-        val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply {
-            inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-            inMutable = true
-        }) ?: throw IllegalStateException("No se pudo decodificar la foto")
-        val oriented = if (rotation % 360 == 0) decoded else {
-            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height,
-                Matrix().apply { postRotate(rotation.toFloat()) }, true)
-            if (rotated !== decoded) decoded.recycle()
-            if (rotated.isMutable) rotated else rotated.copy(Bitmap.Config.ARGB_8888, true)
-                .also { rotated.recycle() } ?: throw IllegalStateException("No se pudo orientar la foto")
-        }
-        return cropToPreviewFrame(oriented)
-    }
-
-    /** Robust global + tiled normalized-correlation registration. Rejects translation, low confidence,
-     * and spatially inconsistent motion (parallax, focus breathing, rotation or moving subjects). */
-    private fun estimateAlignment(base: Bitmap, other: Bitmap): Alignment {
-        val sampleW = ALIGN_SAMPLE_WIDTH
-        val sampleH = maxOf(96, (sampleW.toFloat() * base.height / base.width).toInt())
-        val a = Bitmap.createScaledBitmap(base, sampleW, sampleH, true)
-        val b = Bitmap.createScaledBitmap(other, sampleW, sampleH, true)
-        val pa = IntArray(sampleW * sampleH)
-        val pb = IntArray(sampleW * sampleH)
-        try {
-            a.getPixels(pa, 0, sampleW, 0, 0, sampleW, sampleH)
-            b.getPixels(pb, 0, sampleW, 0, 0, sampleW, sampleH)
-        } finally {
-            if (a !== base) a.recycle()
-            if (b !== other) b.recycle()
-        }
-        val radius = ALIGN_SEARCH_RADIUS
-        val global = bestTranslation(pa, pb, sampleW, sampleH, radius, 2, 2, sampleW - 2, sampleH - 2, 2)
-        if (global.score < MIN_ALIGNMENT_CORRELATION || global.margin < MIN_ALIGNMENT_MARGIN) {
-            throw UnsafeStackMovementException("No pude encontrar suficientes detalles iguales. Fija el encuadre en una escena quieta y vuelve a tomar ambos planos.")
-        }
-        val minSide = min(base.width, base.height)
-        val tooFar = abs(global.x.toFloat() * base.width / sampleW) > minSide * MAX_TRANSLATION_FRACTION ||
-            abs(global.y.toFloat() * base.height / sampleH) > minSide * MAX_TRANSLATION_FRACTION
-        if (tooFar || abs(global.x) >= radius - 1 || abs(global.y) >= radius - 1) {
-            throw UnsafeStackMovementException("El encuadre cambió demasiado entre tomas. Apoya el teléfono, conserva el mismo encuadre y repite los dos enfoques.")
-        }
-        val cellW = sampleW / 3
-        val cellH = sampleH / 3
-        var goodLocalMatches = 0
-        for (gy in 0..2) for (gx in 0..2) {
-            val left = gx * cellW + 3
-            val top = gy * cellH + 3
-            val right = if (gx == 2) sampleW - 3 else (gx + 1) * cellW - 3
-            val bottom = if (gy == 2) sampleH - 3 else (gy + 1) * cellH - 3
-            if (right - left < 20 || bottom - top < 20) continue
-            val local = bestTranslation(
-                pa, pb, sampleW, sampleH, LOCAL_SEARCH_RADIUS,
-                left, top, right, bottom, 3,
-                global.x - LOCAL_SEARCH_RADIUS, global.x + LOCAL_SEARCH_RADIUS,
-                global.y - LOCAL_SEARCH_RADIUS, global.y + LOCAL_SEARCH_RADIUS
-            )
-            if (local.score >= LOCAL_MIN_CORRELATION && local.margin >= LOCAL_MIN_MARGIN) {
-                goodLocalMatches++
-                if (abs(local.x - global.x) > LOCAL_MOTION_TOLERANCE || abs(local.y - global.y) > LOCAL_MOTION_TOLERANCE) {
-                    throw UnsafeStackMovementException("Los planos no coinciden igual en toda la escena (posible paralaje o cambio de enfoque). No los combiné; fija el teléfono y vuelve a intentarlo.")
-                }
-            }
-        }
-        if (goodLocalMatches < MIN_LOCAL_MATCHES) {
-            throw UnsafeStackMovementException("La escena cambió o no tiene suficientes detalles comunes para alinearla con seguridad. Repite ambas tomas sin mover el encuadre.")
-        }
-        return Alignment(
-            (global.x.toFloat() * base.width / sampleW).toInt(),
-            (global.y.toFloat() * base.height / sampleH).toInt(),
-            global.score,
-            goodLocalMatches
-        )
-    }
-
-    private fun bestTranslation(
-        a: IntArray, b: IntArray, width: Int, height: Int, radius: Int,
-        left: Int, top: Int, right: Int, bottom: Int, step: Int,
-        minDx: Int = -radius, maxDx: Int = radius, minDy: Int = -radius, maxDy: Int = radius
-    ): Match {
-        var bestScore = -2f
-        var secondScore = -2f
-        var bestX = 0
-        var bestY = 0
-        for (dy in minDy..maxDy) for (dx in minDx..maxDx) {
-            var n = 0L; var sumA = 0L; var sumB = 0L
-            var sumAA = 0L; var sumBB = 0L; var sumAB = 0L
-            var y = maxOf(top, 1 - dy)
-            val yEnd = minOf(bottom, height - 1 - dy)
-            while (y < yEnd) {
-                var x = maxOf(left, 1 - dx)
-                val xEnd = minOf(right, width - 1 - dx)
-                while (x < xEnd) {
-                    val va = luma(a[y * width + x])
-                    val vb = luma(b[(y + dy) * width + x + dx])
-                    n++; sumA += va; sumB += vb; sumAA += va.toLong() * va; sumBB += vb.toLong() * vb; sumAB += va.toLong() * vb
-                    x += step
-                }
-                y += step
-            }
-            if (n < 80) continue
-            val cov = n.toDouble() * sumAB - sumA.toDouble() * sumB
-            val varA = n.toDouble() * sumAA - sumA.toDouble() * sumA
-            val varB = n.toDouble() * sumBB - sumB.toDouble() * sumB
-            if (varA <= 1.0 || varB <= 1.0) continue
-            val score = (cov / sqrt(varA * varB)).toFloat()
-            if (score > bestScore) {
-                if (abs(dx - bestX) > 2 || abs(dy - bestY) > 2) secondScore = maxOf(secondScore, bestScore)
-                bestScore = score; bestX = dx; bestY = dy
-            } else if (abs(dx - bestX) > 2 || abs(dy - bestY) > 2) {
-                secondScore = maxOf(secondScore, score)
-            }
-        }
-        return Match(bestX, bestY, bestScore, bestScore - secondScore)
-    }
-
-    private fun luma(color: Int): Int = (Color.red(color) * 77 + Color.green(color) * 150 + Color.blue(color) * 29) shr 8
-
-    /** Choose sharp source by a neighborhood focus mask. No per-pixel minimum 8% blur blend. */
-    private fun fuseBySharpness(far: Bitmap, near: Bitmap): Bitmap {
-        if (far.width != near.width || far.height != near.height) {
-            val resized = Bitmap.createScaledBitmap(near, far.width, far.height, true)
-            val result = fuseBySharpness(far, resized)
-            if (resized !== near) resized.recycle()
-            return result
-        }
-        val width = far.width
-        val height = far.height
-        val alignment = estimateAlignment(far, near)
-        val tile = FOCUS_TILE_SIZE
-        val cols = (width + tile - 1) / tile
-        val rows = (height + tile - 1) / tile
-        val farFocus = focusEnergyMap(far, tile, cols, rows, 0, 0)
-        val nearFocus = focusEnergyMap(near, tile, cols, rows, alignment.x, alignment.y)
-        val mask = FloatArray(cols * rows)
-        for (gy in 0 until rows) for (gx in 0 until cols) {
-            val f = farFocus[gy * cols + gx]
-            val n = nearFocus[gy * cols + gx]
-            val total = f + n + FOCUS_SCORE_EPSILON
-            val relative = (f - n) / total
-            mask[gy * cols + gx] = when {
-                f < FOCUS_MIN_TEXTURE && n < FOCUS_MIN_TEXTURE -> 1f
-                relative > FOCUS_DECISION_THRESHOLD -> 1f
-                relative < -FOCUS_DECISION_THRESHOLD -> 0f
-                else -> 0.5f
-            }
-        }
-        val softMask = smoothFocusMask(mask, cols, rows)
-        val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val rowOut = IntArray(width)
-        val farRow = IntArray(width)
-        val nearRow = IntArray(width)
-        for (y in 0 until height) {
-            far.getPixels(farRow, 0, width, 0, y, width, 1)
-            val sourceY = y + alignment.y
-            val validY = sourceY in 0 until height
-            if (validY) near.getPixels(nearRow, 0, width, 0, sourceY, width, 1)
-            for (x in 0 until width) {
-                val sourceX = x + alignment.x
-                if (!validY || sourceX !in 0 until width) {
-                    rowOut[x] = farRow[x]
-                    continue
-                }
-                val weightFar = softMask[(y / tile).coerceIn(0, rows - 1) * cols + (x / tile).coerceIn(0, cols - 1)]
-                if (weightFar >= 0.995f) rowOut[x] = farRow[x]
-                else if (weightFar <= 0.005f) rowOut[x] = nearRow[sourceX]
-                else {
-                    val fp = farRow[x]; val np = nearRow[sourceX]; val wn = 1f - weightFar
-                    rowOut[x] = Color.rgb(
-                        (Color.red(fp) * weightFar + Color.red(np) * wn).toInt().coerceIn(0, 255),
-                        (Color.green(fp) * weightFar + Color.green(np) * wn).toInt().coerceIn(0, 255),
-                        (Color.blue(fp) * weightFar + Color.blue(np) * wn).toInt().coerceIn(0, 255)
-                    )
-                }
-            }
-            output.setPixels(rowOut, 0, width, 0, y, width, 1)
-        }
-        return output
-    }
-
-    /** Mean Laplacian energy per tile; computed row-wise to keep peak memory bounded. */
-    private fun focusEnergyMap(bitmap: Bitmap, tile: Int, cols: Int, rows: Int, offsetX: Int, offsetY: Int): FloatArray {
-        val sums = FloatArray(cols * rows)
-        val counts = IntArray(cols * rows)
-        val width = bitmap.width
-        val height = bitmap.height
-        val rowA = IntArray(width); val rowB = IntArray(width); val rowC = IntArray(width)
-        for (y in 1 until height - 1) {
-            bitmap.getPixels(rowA, 0, width, 0, y - 1, width, 1)
-            bitmap.getPixels(rowB, 0, width, 0, y, width, 1)
-            bitmap.getPixels(rowC, 0, width, 0, y + 1, width, 1)
-            val gy = ((y - offsetY) / tile).coerceIn(0, rows - 1)
-            for (x in 1 until width - 1) {
-                val lap = abs(4 * luma(rowB[x]) - luma(rowB[x - 1]) - luma(rowB[x + 1]) - luma(rowA[x]) - luma(rowC[x]))
-                val gx = ((x - offsetX) / tile).coerceIn(0, cols - 1)
-                val idx = gy * cols + gx
-                sums[idx] += lap.toFloat()
-                counts[idx]++
-            }
-        }
-        for (i in sums.indices) if (counts[i] > 0) sums[i] /= counts[i]
-        return sums
-    }
-
-    private fun smoothFocusMask(input: FloatArray, cols: Int, rows: Int): FloatArray {
-        val output = FloatArray(input.size)
-        for (y in 0 until rows) for (x in 0 until cols) {
-            var sum = 0f; var total = 0f
-            for (dy in -1..1) for (dx in -1..1) {
-                val xx = x + dx; val yy = y + dy
-                if (xx !in 0 until cols || yy !in 0 until rows) continue
-                val weight = if (dx == 0 && dy == 0) 4f else if (dx == 0 || dy == 0) 2f else 1f
-                sum += input[yy * cols + xx] * weight; total += weight
-            }
-            output[y * cols + x] = (sum / total).coerceIn(0f, 1f)
-        }
-        return output
-    }
-
     private fun takePhoto() {
-        if (focusStackEnabled) {
-            Toast.makeText(this, "Toca un punto de la vista previa para enfocar y tomar cada plano.", Toast.LENGTH_LONG).show()
-            return
-        }
         val capture = imageCapture ?: run {
             Toast.makeText(this, "La cámara todavía está iniciando.", Toast.LENGTH_SHORT).show()
             return
@@ -1336,29 +837,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private companion object {
-        const val MAX_STACK_DIMENSION = 2048
-        const val SENSOR_FALLBACK_SETTLE_MS = 650L
-        const val SENSOR_FRESH_MS = 300L
-        const val STABLE_WINDOW_MS = 400L
-        const val SETTLE_TIMEOUT_MS = 3000L
-        const val SETTLE_POLL_MS = 50L
-        const val LINEAR_ACCEL_STABLE_MPS2 = 0.18f
-        const val GYRO_STABLE_RAD_S = 0.055f
-        const val ALIGN_SAMPLE_WIDTH = 160
-        const val ALIGN_SEARCH_RADIUS = 28
-        const val LOCAL_SEARCH_RADIUS = 5
-        const val MIN_ALIGNMENT_CORRELATION = 0.42f
-        const val MIN_ALIGNMENT_MARGIN = 0.009f
-        const val LOCAL_MIN_CORRELATION = 0.48f
-        const val LOCAL_MIN_MARGIN = 0.010f
-        const val MIN_LOCAL_MATCHES = 3
-        const val LOCAL_MOTION_TOLERANCE = 3
-        const val MAX_TRANSLATION_FRACTION = 0.025f
-        const val FOCUS_TILE_SIZE = 24
-        const val FOCUS_SCORE_EPSILON = 4f
-        const val FOCUS_MIN_TEXTURE = 7f
-        const val FOCUS_DECISION_THRESHOLD = 0.10f
-
         const val PREVIEW_SHADER = """
             uniform shader input;
             uniform float saturation;
@@ -1390,20 +868,8 @@ class MainActivity : AppCompatActivity() {
         (value * resources.displayMetrics.density).toInt()
 
 
-    override fun onResume() {
-        super.onResume()
-        registerMotionSensors()
-    }
-
-    override fun onPause() {
-        unregisterMotionSensors()
-        super.onPause()
-    }
-
     override fun onDestroy() {
-        unregisterMotionSensors()
         super.onDestroy()
         if (::cameraExecutor.isInitialized) cameraExecutor.shutdown()
-        processingExecutor.shutdown()
     }
 }
