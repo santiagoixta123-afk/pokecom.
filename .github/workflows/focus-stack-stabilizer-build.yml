@@ -1,0 +1,94 @@
+name: Build and release PokeCam still focus-stack stabilizer
+
+on:
+  push:
+    branches: [focus-stack-stabilizer-2026]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify branch, source hash and change scope
+        env:
+          BASE_COMMIT: 3d0bdaef98bff01a9334cee9f9f6dae1a5bbf078
+          EXPECTED_SOURCE_SHA256: 7f39b57f0e7d1d286638995ae38e0908ce0a1082407d9ad11c25bb08f8ce1cdf
+        run: |
+          test "$GITHUB_REF_NAME" = "focus-stack-stabilizer-2026"
+          test "$(sha256sum MainActivity.kt | cut -d' ' -f1)" = "$EXPECTED_SOURCE_SHA256"
+          changed="$(git diff --name-only "$BASE_COMMIT" "$GITHUB_SHA")"
+          printf '%s\n' "$changed"
+          test -n "$changed"
+          while IFS= read -r path; do
+            case "$path" in
+              MainActivity.kt|.github/workflows/focus-stack-stabilizer-build.yml) ;;
+              *) echo "Unexpected file outside stabilizer scope: $path" >&2; exit 1 ;;
+            esac
+          done <<EOF
+          $changed
+          EOF
+          test -f '.github/workflows/focus-stack-build.yml'
+          ! grep -q 'focus-stack-stabilizer-2026' '.github/workflows/focus-stack-build.yml'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: 15859902
+      - name: Install Android SDK 35
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+      - name: Extract exact Project 2 source and apply verified activity
+        run: |
+          test -f 'PokeCam-Codigo-Android (1).zip'
+          mkdir -p source
+          unzip -q 'PokeCam-Codigo-Android (1).zip' -d source
+          test -f source/PokeCam/gradlew
+          cp MainActivity.kt source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt
+          test "$(sha256sum source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt | cut -d' ' -f1)" = "$(sha256sum MainActivity.kt | cut -d' ' -f1)"
+          chmod +x source/PokeCam/gradlew
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('source/PokeCam/app/build.gradle.kts')
+          s = p.read_text()
+          if 'compileOptions {' not in s:
+              block = '''    compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+          '''
+              s = s.replace('android {\n', 'android {\n' + block, 1)
+              p.write_text(s)
+          PY
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --no-daemon
+        working-directory: source/PokeCam
+      - name: Write build provenance
+        run: |
+          mkdir -p dist
+          cp source/PokeCam/app/build/outputs/apk/debug/app-debug.apk dist/PokeCam-focus-stack-stabilizer-debug.apk
+          printf 'branch=%s\ncommit=%s\nsource_sha256=%s\nscope=Project 2 focus-stack still-image stabilization only\n' "$GITHUB_REF_NAME" "$GITHUB_SHA" "$(sha256sum MainActivity.kt | cut -d' ' -f1)" > dist/build-metadata.txt
+          sha256sum dist/PokeCam-focus-stack-stabilizer-debug.apk >> dist/build-metadata.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PokeCam-focus-stack-stabilizer-debug
+          path: dist/*
+          if-no-files-found: error
+      - name: Publish new isolated prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pokecom-focus-stack-stabilizer-2026-prerelease
+          target_commitish: ${{ github.sha }}
+          name: PokeCam Focus-stack stabilizer prerelease
+          prerelease: true
+          generate_release_notes: true
+          files: |
+            dist/PokeCam-focus-stack-stabilizer-debug.apk
+            dist/build-metadata.txt
