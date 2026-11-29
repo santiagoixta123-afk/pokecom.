@@ -1,0 +1,111 @@
+name: Build and release PokeCam quality presets
+
+on:
+  push:
+    branches: [project2-quality-presets-2026]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify isolated Project 2 source and pinned input
+        env:
+          BASE_COMMIT: ea64525d6b7ce652728e1f9923a134c7d57996e6
+          EXPECTED_SOURCE_SHA256: 7ffd7de23af60f6bcd0f270cb4917372ee9497c3045dbc90acc387380b568236
+        run: |
+          test "$GITHUB_REF_NAME" = "project2-quality-presets-2026"
+          test "$(sha256sum MainActivity.kt | cut -d' ' -f1)" = "$EXPECTED_SOURCE_SHA256"
+          changed="$(git diff --name-only "$BASE_COMMIT" "$GITHUB_SHA")"
+          printf '%s\n' "$changed"
+          while IFS= read -r path; do
+            case "$path" in
+              MainActivity.kt|.github/workflows/project2-quality-build.yml) ;;
+              *) echo "Unexpected file outside the isolated Project 2 branch: $path" >&2; exit 1 ;;
+            esac
+          done <<EOF
+          $changed
+          EOF
+          test "$(grep -c 'capture.takePicture(' MainActivity.kt)" -eq 1
+          ! grep -qiE 'focus.?stack|Todo enfocado|fuseBySharpness|processFocusStack|firstStackJpeg' MainActivity.kt
+          grep -q 'HIGHEST_AVAILABLE_STRATEGY' MainActivity.kt
+          grep -q 'Salida real:' MainActivity.kt
+          grep -q 'Vivo suave' MainActivity.kt
+          grep -q 'Cine/Bonito' MainActivity.kt
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: 15859902
+      - name: Install Android SDK 35
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+      - name: Extract the pinned Android project and apply checked root source
+        env:
+          EXPECTED_SOURCE_SHA256: 7ffd7de23af60f6bcd0f270cb4917372ee9497c3045dbc90acc387380b568236
+        run: |
+          test -f 'PokeCam-Codigo-Android (1).zip'
+          mkdir -p source
+          unzip -q 'PokeCam-Codigo-Android (1).zip' -d source
+          test -f source/PokeCam/gradlew
+          cp MainActivity.kt source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt
+          test "$(sha256sum source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt | cut -d' ' -f1)" = "$EXPECTED_SOURCE_SHA256"
+          chmod +x source/PokeCam/gradlew
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('source/PokeCam/app/build.gradle.kts')
+          s = p.read_text()
+          if 'compileOptions {' not in s:
+              block = '''    compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+          '''
+              s = s.replace('android {\n', 'android {\n' + block, 1)
+              p.write_text(s)
+          PY
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --no-daemon
+        working-directory: source/PokeCam
+      - name: Verify APK manifest and single-shot output
+        run: |
+          apk='source/PokeCam/app/build/outputs/apk/debug/app-debug.apk'
+          test -f "$apk"
+          aapt dump badging "$apk" | grep -q "package: name='com.sandtrux.pokecam'"
+          mkdir -p apkcheck
+          unzip -q "$apk" 'classes*.dex' -d apkcheck
+          ! grep -a -qiE 'FocusStack|Todo enfocado|fuseBySharpness|processFocusStack|firstStackJpeg' apkcheck/classes*.dex
+          grep -a -q 'Cine/Bonito' apkcheck/classes*.dex
+      - name: Prepare release files
+        env:
+          EXPECTED_SOURCE_SHA256: 7ffd7de23af60f6bcd0f270cb4917372ee9497c3045dbc90acc387380b568236
+        run: |
+          mkdir -p dist
+          cp source/PokeCam/app/build/outputs/apk/debug/app-debug.apk dist/PokeCam-quality-presets-debug.apk
+          printf 'branch=%s\ncommit=%s\nsource_sha256=%s\npackage=com.sandtrux.pokecam\nresolution=CameraX highest supported output when selected; app reports bound ImageCapture resolution; no sensor-pixel upscaling\ncolor_presets=Natural, Vivo suave, Cine/Bonito\nfocus=single tap point AF; double tap best-effort centered/wide AF; AF flags only, no exposure adjustment; one photo per shutter\nlimitations=not tested on Galaxy A36; actual resolutions depend on device/camera\n' "$GITHUB_REF_NAME" "$GITHUB_SHA" "$EXPECTED_SOURCE_SHA256" > dist/build-metadata.txt
+          sha256sum dist/PokeCam-quality-presets-debug.apk >> dist/build-metadata.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PokeCam-quality-presets
+          path: dist/*
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pokecom-quality-presets-2026-prerelease
+          target_commitish: ${{ github.sha }}
+          name: PokeCam quality presets prerelease
+          prerelease: true
+          generate_release_notes: true
+          files: |
+            dist/PokeCam-quality-presets-debug.apk
+            dist/build-metadata.txt
