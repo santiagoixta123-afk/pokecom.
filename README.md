@@ -1,17 +1,21 @@
-# PokeCam — Project 2
+# PokeCam — Proyecto 2
 
-This branch is a clean restart from the existing repository history. The earlier sources and commits remain unchanged on `main` and in the parent history; Project 1 (Cámara PRO) is a separate repository and is not modified.
+## Etapa 1: vista previa en vivo de la cámara trasera
 
-## Stage 1: rear-camera live preview
+Esta rama parte de la última fuente antes del primer fallo registrado de GitHub Actions: commit `2b8161af914ee52fb09320bb105c11303b780630`, que contiene el archivo `PokeCam-Codigo-Android (1).zip`. El primer run fallido fue el commit siguiente, `782f64e7dec3c8c4fec3406296a475bee7da21c8`, que añadió cambios del modo Luna. Se conserva el historial; no se reemplazó la rama `main` ni se tocó el repositorio separado de Cámara PRO.
 
-The only camera feature is a live preview from the rear camera using CameraX `Preview` + `PreviewView` and the standard camera pipeline. The stream is expected to update as the phone moves. Android's runtime camera permission is requested. The only UI overlay is a small PokeCam/status label and minimal permission/error messaging.
+Sobre esa base conocida se quitó captura de fotos, filtros, zoom, exposición y controles avanzados. Esta etapa solo usa CameraX `Preview` + `PreviewView` con la cámara trasera y el flujo estándar. Android solicita el permiso de cámara en tiempo de ejecución. La interfaz solo muestra una etiqueta mínima de PokeCam y mensajes de permiso/error. No usa sensores de orientación personalizados ni procesamiento de imagen.
 
-No color profiles or filters, Luna, HDR, zoom controls, image capture, shaders, `RenderEffect`, or internet permission are included.
+### Alcance excluido de esta etapa
 
-GitHub Actions builds a debug-signed diagnostic APK and checks APK identity, camera permission, absence of internet permission, and signature. A successful CI build is not a physical-device test: camera launch, motion response, orientation, and Play Protect remain untested on the phone.
+Sin perfiles ni filtros de color, Luna, HDR, controles de zoom, captura, shaders, `RenderEffect` ni permiso de Internet.
 
-If Google Play Protect labels this APK harmful, **do not install it and do not disable Play Protect**. Request Google Play Protect review; no signature or packaging changes are made to bypass its checks.
+### Estado de verificación
 
-## Next stage
+GitHub Actions compiló el APK de diagnóstico firmado con clave debug y verificó paquete, etiqueta, permiso de cámara, ausencia de permiso de Internet y firma. La compilación no prueba el inicio de la app ni la vista previa en un teléfono físico; tampoco se ha probado la respuesta al movimiento, la orientación en el teléfono ni Play Protect.
 
-Stage 2, only after Stage 1 is verified on-device: add just a Natural color-rendering adjustment to the live preview. No capture, HDR, Luna, or zoom controls in that stage.
+Si Google Play Protect marca este APK como dañino, no lo instales ni desactives Play Protect. Solicita una revisión de Google Play Protect; no se cambiará la firma ni el empaquetado para evadir sus comprobaciones.
+
+## Siguiente etapa
+
+Solo después de probar la vista previa de esta etapa en el teléfono: añadir un único ajuste de color Natural en la vista en vivo. Sin captura, HDR, Luna ni controles de zoom en esa etapa.
