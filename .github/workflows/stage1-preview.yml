@@ -3,6 +3,12 @@ on:
   push:
     branches: [stage1-live-preview]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish the verified Stage 1 APK as a public prerelease'
+        required: true
+        type: boolean
+        default: false
 permissions:
   contents: write
 jobs:
@@ -70,3 +76,23 @@ jobs:
             source/PokeCam/app/build/outputs/apk/debug/apk-badging.txt
             source/PokeCam/app/build/outputs/apk/debug/build-metadata.txt
           if-no-files-found: error
+      - name: Publish direct APK release
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pokecam-stage1-live-preview-${{ github.run_id }}
+          target_commitish: ${{ github.sha }}
+          name: PokeCam Stage 1 — Rear camera live preview only — run ${{ github.run_id }}
+          prerelease: true
+          generate_release_notes: false
+          body: |
+            Verified Stage 1 diagnostic build: rear CameraX live preview only.
+
+            No image capture, filters, HDR, zoom, Night/Moon processing, or other stages are included. Debug-signed; physical-device testing and Play Protect status are not verified. See the attached build metadata, permissions, signature details, and SHA-256 checksum.
+          files: |
+            source/PokeCam/app/build/outputs/apk/debug/app-debug.apk
+            source/PokeCam/app/build/outputs/apk/debug/SHA256SUMS.txt
+            source/PokeCam/app/build/outputs/apk/debug/apk-signature.txt
+            source/PokeCam/app/build/outputs/apk/debug/permissions.txt
+            source/PokeCam/app/build/outputs/apk/debug/apk-badging.txt
+            source/PokeCam/app/build/outputs/apk/debug/build-metadata.txt
