@@ -1,0 +1,103 @@
+name: Build and release PokeCam single-shot AF
+
+on:
+  push:
+    branches: [single-photo-two-point-focus-2026]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify isolated branch, source hash and single-capture behavior
+        env:
+          BASE_COMMIT: 4fe9d7819d1c5ddd1f61e7c11571ff26390f0a4b
+          EXPECTED_SOURCE_SHA256: 32a448bdec77c265283fb39fc210c4ee6da344df1ac218d1e95f544735f156fc
+        run: |
+          test "$GITHUB_REF_NAME" = "single-photo-two-point-focus-2026"
+          test "$(sha256sum MainActivity.kt | cut -d' ' -f1)" = "$EXPECTED_SOURCE_SHA256"
+          changed="$(git diff --name-only "$BASE_COMMIT" "$GITHUB_SHA")"
+          printf '%s\n' "$changed"
+          while IFS= read -r path; do
+            case "$path" in
+              MainActivity.kt|.github/workflows/single-photo-af-build.yml) ;;
+              *) echo "Unexpected file outside the new Project 2 branch: $path" >&2; exit 1 ;;
+            esac
+          done <<EOF
+          $changed
+          EOF
+          test "$(grep -c 'capture.takePicture(' MainActivity.kt)" -eq 1
+          ! grep -qiE 'focus.?stack|Todo enfocado|fuseBySharpness|processFocusStack|firstStackJpeg' MainActivity.kt
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: 15859902
+      - name: Install Android SDK 35
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+      - name: Extract Project 2 source and apply pinned activity
+        run: |
+          test -f 'PokeCam-Codigo-Android (1).zip'
+          mkdir -p source
+          unzip -q 'PokeCam-Codigo-Android (1).zip' -d source
+          test -f source/PokeCam/gradlew
+          cp MainActivity.kt source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt
+          test "$(sha256sum source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt | cut -d' ' -f1)" = "$EXPECTED_SOURCE_SHA256"
+          chmod +x source/PokeCam/gradlew
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('source/PokeCam/app/build.gradle.kts')
+          s = p.read_text()
+          if 'compileOptions {' not in s:
+              block = '''    compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+          '''
+              s = s.replace('android {\n', 'android {\n' + block, 1)
+              p.write_text(s)
+          PY
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --no-daemon
+        working-directory: source/PokeCam
+      - name: Verify packaged app has no focus-stack code and one capture route
+        run: |
+          apk='source/PokeCam/app/build/outputs/apk/debug/app-debug.apk'
+          test -f "$apk"
+          mkdir -p apkcheck
+          unzip -q "$apk" 'classes*.dex' -d apkcheck
+          ! grep -a -qiE 'FocusStack|Todo enfocado|fuseBySharpness|processFocusStack|firstStackJpeg' apkcheck/classes*.dex
+          grep -a -q 'Enfoque' apkcheck/classes*.dex
+      - name: Prepare direct-download release
+        run: |
+          mkdir -p dist
+          cp source/PokeCam/app/build/outputs/apk/debug/app-debug.apk dist/PokeCam-single-shot-AF-debug.apk
+          printf 'branch=%s\ncommit=%s\nsource_sha256=%s\nmode=single tap focuses point; double tap requests best-effort wide AF; shutter takes one photo\nlimitations=wide AF is not guaranteed all-distance focus; no exposure compensation changes from AF gesture\n' "$GITHUB_REF_NAME" "$GITHUB_SHA" "$EXPECTED_SOURCE_SHA256" > dist/build-metadata.txt
+          sha256sum dist/PokeCam-single-shot-AF-debug.apk >> dist/build-metadata.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PokeCam-single-shot-AF
+          path: dist/*
+          if-no-files-found: error
+      - name: Publish isolated prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pokecom-single-shot-af-2026-prerelease
+          target_commitish: ${{ github.sha }}
+          name: PokeCam single-shot AF prerelease
+          prerelease: true
+          generate_release_notes: true
+          files: |
+            dist/PokeCam-single-shot-AF-debug.apk
+            dist/build-metadata.txt
