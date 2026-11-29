@@ -1,6 +1,9 @@
 name: Publish PokeCam focus-stack prerelease
 
 on:
+  push:
+    branches:
+      - release-automation-focus-stack-2026
   workflow_dispatch:
 
 permissions:
