@@ -1,4 +1,4 @@
-name: Build PokeCam APK
+name: Build PokeCam Project 2 Android preview
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -14,30 +14,34 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
           cmdline-tools-version: 15859902
+
       - name: Install Android SDK 35
         run: |
           yes | sdkmanager --licenses
           sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
-      - name: Extract project from source ZIP
+
+      - name: Verify and extract the selected PokeCam Project 2 source
         run: |
-          test -f "PokeCam-Codigo-Android (1).zip"
-          unzip -q "PokeCam-Codigo-Android (1).zip" -d source
+          echo '834a8fafa3be890a44e28a4f0d71f728314cccf8a86553cfbea76d9cc288af70  PokeCam-Project2-source-v2.zip' | sha256sum -c -
+          unzip -q PokeCam-Project2-source-v2.zip -d source
           test -f source/PokeCam/gradlew
           test -f source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt
+          grep -Fq 'applicationId = "com.sandtrux.pokecam.diagnostic"' source/PokeCam/app/build.gradle.kts
+          grep -Fq 'PokeCam startup failed' source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt
+          grep -Fq 'showStartupFailure(failure)' source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt
           chmod +x source/PokeCam/gradlew
-      - name: Verify startup diagnostics exist in bundled source
-        run: |
-          grep -q 'PokeCam startup failed' source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt
-          grep -q 'showStartupFailure(failure)' source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt
+
       - name: Set Java 17 compatibility
         run: |
           python3 - <<'PY'
@@ -53,12 +57,54 @@ jobs:
               s = s.replace("android {\n", "android {\n" + block, 1)
               p.write_text(s)
           PY
+
       - name: Build debug APK
         run: ./gradlew assembleDebug --no-daemon
         working-directory: source/PokeCam
-      - name: Upload APK artifact
+
+      - name: Verify APK identity, permissions, and debug signature; make checksum
+        run: |
+          APK="source/PokeCam/app/build/outputs/apk/debug/app-debug.apk"
+          BUILD_DIR="source/PokeCam/app/build/outputs/apk/debug"
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | tee "$BUILD_DIR/apk-badging.txt"
+          grep -Fq "package: name='com.sandtrux.pokecam.diagnostic'" "$BUILD_DIR/apk-badging.txt"
+          grep -Fq "application-label:'PokeCam · prueba'" "$BUILD_DIR/apk-badging.txt"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions "$APK" | tee "$BUILD_DIR/permissions.txt"
+          grep -Fq 'android.permission.CAMERA' "$BUILD_DIR/permissions.txt"
+          if grep -Fq 'android.permission.INTERNET' "$BUILD_DIR/permissions.txt"; then echo 'Unexpected INTERNET permission'; exit 1; fi
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK" | tee "$BUILD_DIR/apk-signature.txt"
+          sha256sum "$APK" | tee "$BUILD_DIR/SHA256SUMS.txt"
+          printf '%s\n' 'Application ID: com.sandtrux.pokecam.diagnostic' 'App label: PokeCam · prueba' 'Build type: Android debug APK (debug-signed)' 'Device launch/camera behavior: not tested in this workflow' > "$BUILD_DIR/build-metadata.txt"
+          cat > "$BUILD_DIR/RELEASE-NOTES.md" <<'EOF'
+          PokeCam Project 2 preview, built from the verified source ZIP in this repository.
+
+          This is a debug-signed APK. It has not been installed or tested on a physical Android device. If Google Play Protect flags it, do not install it or disable Play Protect; request Google Play Protect review first.
+          EOF
+
+      - name: Upload APK and verification records as Actions artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PokeCam-Android
-          path: source/PokeCam/app/build/outputs/apk/debug/app-debug.apk
+          name: PokeCam-Project2-Android-preview
+          path: |
+            source/PokeCam/app/build/outputs/apk/debug/app-debug.apk
+            source/PokeCam/app/build/outputs/apk/debug/SHA256SUMS.txt
+            source/PokeCam/app/build/outputs/apk/debug/apk-signature.txt
+            source/PokeCam/app/build/outputs/apk/debug/permissions.txt
+            source/PokeCam/app/build/outputs/apk/debug/apk-badging.txt
+            source/PokeCam/app/build/outputs/apk/debug/build-metadata.txt
           if-no-files-found: error
+
+      - name: Publish downloadable preview APK release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="pokecam-project2-run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" \
+            source/PokeCam/app/build/outputs/apk/debug/app-debug.apk \
+            source/PokeCam/app/build/outputs/apk/debug/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "PokeCam Project 2 preview build ${GITHUB_RUN_NUMBER}" \
+            --notes-file source/PokeCam/app/build/outputs/apk/debug/RELEASE-NOTES.md \
+            --prerelease
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url
