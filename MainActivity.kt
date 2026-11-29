@@ -160,7 +160,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         focusStatus = TextView(this).apply {
-            text = "Un toque: enfoca ese punto. Doble toque: AF amplio (mejor esfuerzo). Después, una sola foto."
+            text = "Un toque: enfoca ese punto. Doble toque: solicita AF amplio (mejor esfuerzo). Después, una sola foto."
             setTextColor(Color.WHITE)
             textSize = 12f
             gravity = Gravity.CENTER
@@ -564,7 +564,7 @@ class MainActivity : AppCompatActivity() {
         if (!::focusStatus.isInitialized) return
         focusStatus.text = message ?: if (wideAfRequested)
             "AF amplio solicitado (mejor esfuerzo). No cambia EV ni brillo; pulsa el disparador para una sola foto."
-        else "Un toque enfoca ese punto. Doble toque solicita AF amplio (mejor esfuerzo). El disparador toma una sola foto."
+        else "Un toque enfoca ese punto. Doble toque solicita AF amplio (mejor esfuerzo). No cambia EV. El disparador toma una sola foto."
         focusStatus.contentDescription = focusStatus.text.toString()
     }
 
@@ -621,7 +621,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun startFocusAt(active: Camera, point: FocusPoint, isWide: Boolean) {
         try {
-            val meteringPoint = previewView.meteringPointFactory.createPoint(point.x, point.y)
+            val meteringPoint = if (isWide) {
+                previewView.meteringPointFactory.createPoint(point.x, point.y, 1f)
+            } else {
+                previewView.meteringPointFactory.createPoint(point.x, point.y)
+            }
             // AF only: deliberately omit AE/AWB so a focus gesture cannot change exposure or color intensity.
             val action = FocusMeteringAction.Builder(meteringPoint, FocusMeteringAction.FLAG_AF)
                 .setAutoCancelDuration(3, TimeUnit.SECONDS).build()
@@ -638,7 +642,7 @@ class MainActivity : AppCompatActivity() {
             future.addListener({
                 val succeeded = try { future.get().isFocusSuccessful } catch (_: Exception) { false }
                 val message = when {
-                    isWide && succeeded -> "AF automático centrado solicitado; no garantiza nitidez en todas las distancias. EV/brillo sin cambios; una sola foto."
+                    isWide && succeeded -> "AF amplio solicitado (mejor esfuerzo); no garantiza nitidez en todas las distancias. EV/brillo sin cambios; una sola foto."
                     isWide -> "El teléfono no confirmó el AF amplio; resultado no garantizado. EV/brillo sin cambios; una sola foto."
                     succeeded -> "Enfoque del punto solicitado. Pulsa el disparador para una sola foto."
                     else -> "El teléfono no confirmó ese enfoque. La exposición no cambió; puedes tomar una sola foto."
