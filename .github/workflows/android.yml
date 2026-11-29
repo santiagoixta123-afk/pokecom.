@@ -775,6 +775,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: live-preview-fix-2026-v${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
           name: PokeCam - Vista previa en vivo - v${{ github.run_number }}
           prerelease: true
           draft: false
