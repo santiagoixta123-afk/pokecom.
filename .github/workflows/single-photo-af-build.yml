@@ -82,6 +82,8 @@ jobs:
           ! grep -a -qiE 'FocusStack|Todo enfocado|fuseBySharpness|processFocusStack|firstStackJpeg' apkcheck/classes*.dex
           grep -a -q 'Enfoque' apkcheck/classes*.dex
       - name: Prepare direct-download release
+        env:
+          EXPECTED_SOURCE_SHA256: 32a448bdec77c265283fb39fc210c4ee6da344df1ac218d1e95f544735f156fc
         run: |
           mkdir -p dist
           cp source/PokeCam/app/build/outputs/apk/debug/app-debug.apk dist/PokeCam-single-shot-AF-debug.apk
