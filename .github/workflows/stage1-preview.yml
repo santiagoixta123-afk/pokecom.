@@ -77,7 +77,7 @@ jobs:
             source/PokeCam/app/build/outputs/apk/debug/build-metadata.txt
           if-no-files-found: error
       - name: Publish direct APK release
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+        if: (github.event_name == 'workflow_dispatch' && inputs.publish_release) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[publish-stage1-apk]'))
         uses: softprops/action-gh-release@v2
         with:
           tag_name: pokecam-stage1-live-preview-${{ github.run_id }}
