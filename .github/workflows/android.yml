@@ -4,10 +4,11 @@ on:
   push:
     branches:
       - main
+      - live-preview-fix-2026
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -45,7 +46,7 @@ jobs:
         run: |
           cat > source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt <<'KOTLIN'
           package com.sandtrux.pokecam
-
+          
           import android.Manifest
           import android.content.ContentValues
           import android.content.Intent
@@ -88,7 +89,7 @@ jobs:
           import java.util.concurrent.ExecutorService
           import java.util.concurrent.Executors
           import kotlin.math.min
-
+          
           class MainActivity : AppCompatActivity() {
               private lateinit var previewView: PreviewView
               private lateinit var cameraExecutor: ExecutorService
@@ -105,11 +106,12 @@ jobs:
               private var saturation = 2.5f
               private var highlightReduction = 0f
               private var lastPhoto: Uri? = null
-
+              private var previewWarningShown = false
+          
               private enum class Mode(val label: String) {
                   NATURAL("Natural"), SATURADO("Saturado"), CALIDO("Cálido")
               }
-
+          
               private data class ColorSettings(
                   val saturation: Float,
                   val contrast: Float,
@@ -118,15 +120,15 @@ jobs:
                   val blueWarmth: Float,
                   val highlightReduction: Float
               )
-
+          
               private val selectedModes = mutableSetOf(Mode.SATURADO)
-
+          
               private val permissionLauncher =
                   registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                       if (granted) startCamera()
                       else Toast.makeText(this, "Hace falta permiso de cámara.", Toast.LENGTH_LONG).show()
                   }
-
+          
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   window.statusBarColor = Color.BLACK
@@ -139,7 +141,7 @@ jobs:
                       permissionLauncher.launch(Manifest.permission.CAMERA)
                   }
               }
-
+          
               private fun buildInterface() {
                   val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
                   previewView = PreviewView(this).apply {
@@ -147,7 +149,7 @@ jobs:
                       implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                   }
                   root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
-
+          
                   val top = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
@@ -165,7 +167,7 @@ jobs:
                   root.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
                       setMargins(dp(12), dp(12), dp(12), 0)
                   })
-
+          
                   drawer = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       gravity = Gravity.CENTER_HORIZONTAL
@@ -174,7 +176,7 @@ jobs:
                       visibility = View.GONE
                       elevation = dp(14).toFloat()
                   }
-
+          
                   val modeRow = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER
@@ -187,7 +189,7 @@ jobs:
                       })
                   }
                   drawer.addView(modeRow, LinearLayout.LayoutParams(-1, dp(44)))
-
+          
                   saturationLabel = TextView(this).apply {
                       text = "Intensidad de saturación 100%"
                       setTextColor(Color.WHITE)
@@ -195,7 +197,7 @@ jobs:
                       gravity = Gravity.CENTER
                   }
                   drawer.addView(saturationLabel, LinearLayout.LayoutParams(-1, dp(24)))
-
+          
                   val satBar = SeekBar(this).apply {
                       max = 100
                       progress = 100
@@ -210,7 +212,7 @@ jobs:
                       })
                   }
                   drawer.addView(satBar, LinearLayout.LayoutParams(-1, dp(34)))
-
+          
                   val highlightLabel = TextView(this).apply {
                       text = "Bajar reflejos 0%"
                       setTextColor(Color.WHITE)
@@ -218,7 +220,7 @@ jobs:
                       gravity = Gravity.CENTER
                   }
                   drawer.addView(highlightLabel, LinearLayout.LayoutParams(-1, dp(24)))
-
+          
                   val highlightBar = SeekBar(this).apply {
                       max = 100
                       progress = 0
@@ -233,7 +235,7 @@ jobs:
                       })
                   }
                   drawer.addView(highlightBar, LinearLayout.LayoutParams(-1, dp(34)))
-
+          
                   zoomLabel = TextView(this).apply {
                       text = "Zoom 1.0× · máximo 2×"
                       setTextColor(Color.WHITE)
@@ -241,7 +243,7 @@ jobs:
                       gravity = Gravity.CENTER
                   }
                   drawer.addView(zoomLabel, LinearLayout.LayoutParams(-1, dp(22)))
-
+          
                   val zoomBar = SeekBar(this).apply {
                       max = 100
                       progress = 0
@@ -259,7 +261,7 @@ jobs:
                       })
                   }
                   drawer.addView(zoomBar, LinearLayout.LayoutParams(-1, dp(32)))
-
+          
                   val exposureRow = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER
@@ -269,18 +271,18 @@ jobs:
                   exposureRow.addView(smallButton("EV +") { changeExposure(1) },
                       LinearLayout.LayoutParams(0, dp(38), 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
                   drawer.addView(exposureRow, LinearLayout.LayoutParams(-1, dp(42)))
-
+          
                   root.addView(drawer, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
                       setMargins(dp(12), 0, dp(12), dp(105))
                   })
-
+          
                   val dock = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
                       setPadding(dp(22), dp(8), dp(22), dp(12))
                       background = rounded(0xD90C0D10.toInt(), 28)
                   }
-
+          
                   thumbnail = ImageView(this).apply {
                       scaleType = ImageView.ScaleType.CENTER_CROP
                       background = rounded(0xFF35363B.toInt(), 14)
@@ -289,9 +291,9 @@ jobs:
                       contentDescription = "Abrir última foto"
                   }
                   dock.addView(thumbnail, LinearLayout.LayoutParams(dp(48), dp(48)))
-
+          
                   dock.addView(View(this), LinearLayout.LayoutParams(0, dp(1), 1f))
-
+          
                   val captureButton = TextView(this).apply {
                       text = "●"
                       textSize = 30f
@@ -303,17 +305,17 @@ jobs:
                       contentDescription = "Tomar foto"
                   }
                   dock.addView(captureButton, LinearLayout.LayoutParams(dp(68), dp(68)))
-
+          
                   dock.addView(View(this), LinearLayout.LayoutParams(0, dp(1), 1f))
-
+          
                   val flipButton = smallButton("↻") { switchCamera() }
                   flipButton.textSize = 24f
                   dock.addView(flipButton, LinearLayout.LayoutParams(dp(52), dp(48)))
-
+          
                   root.addView(dock, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
                       setMargins(dp(12), 0, dp(12), dp(10))
                   })
-
+          
                   shutterOverlay = View(this).apply {
                       setBackgroundColor(Color.BLACK)
                       visibility = View.GONE
@@ -325,13 +327,13 @@ jobs:
                   updateModeButtons()
                   updatePreviewEffect()
               }
-
+          
               private fun rounded(color: Int, radiusDp: Int) =
                   android.graphics.drawable.GradientDrawable().apply {
                       setColor(color)
                       cornerRadius = dp(radiusDp).toFloat()
                   }
-
+          
               private fun smallButton(label: String, action: () -> Unit) =
                   Button(this).apply {
                       text = label
@@ -342,17 +344,17 @@ jobs:
                       setPadding(dp(8), 0, dp(8), 0)
                       setOnClickListener { action() }
                   }
-
+          
               private fun toggleDrawer() {
                   drawer.visibility = if (drawer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
               }
-
+          
               private fun setMode(mode: Mode) {
                   if (!selectedModes.add(mode)) selectedModes.remove(mode)
                   updateModeButtons()
                   updatePreviewEffect()
               }
-
+          
               private fun updateModeButtons() {
                   if (!::drawer.isInitialized) return
                   val row = drawer.getChildAt(0) as? LinearLayout ?: return
@@ -365,7 +367,7 @@ jobs:
                       )
                   }
               }
-
+          
               private fun currentColorSettings(): ColorSettings {
                   var sat = 1f
                   var contrast = 1f
@@ -385,7 +387,7 @@ jobs:
                   }
                   return ColorSettings(sat, contrast, redWarmth, greenWarmth, blueWarmth, highlightReduction)
               }
-
+          
               private fun updatePreviewEffect() {
                   if (!::previewView.isInitialized) return
                   val settings = currentColorSettings()
@@ -399,17 +401,65 @@ jobs:
                           shader.setFloatUniform("blueWarmth", settings.blueWarmth / 255f)
                           shader.setFloatUniform("highlightReduction", settings.highlightReduction)
                           previewView.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "input"))
-                      } catch (_: Exception) {
-                          previewView.setRenderEffect(null)
+                          previewView.invalidate()
+                          previewView.postInvalidateOnAnimation()
+                          return
+                      } catch (error: Exception) {
+                          // Keep the live image usable if this GPU/OS cannot compile the runtime shader.
+                          applyPreviewColorMatrix(settings)
+                          warnPreviewOnce("Vista previa en modo compatible; los reflejos pueden diferir. La foto conserva el ajuste completo.")
+                          return
                       }
-                  } else if (Build.VERSION.SDK_INT >= 31) {
-                      val colorMatrix = ColorMatrix().apply { setSaturation(settings.saturation) }
-                      previewView.setRenderEffect(
-                          RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(colorMatrix))
-                      )
+                  }
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      applyPreviewColorMatrix(settings)
+                      if (settings.highlightReduction > 0f) {
+                          warnPreviewOnce("En esta versión de Android, bajar reflejos se aplica al guardar; el resto se previsualiza.")
+                      }
+                  } else {
+                      previewView.setRenderEffect(null)
+                      warnPreviewOnce("Android no permite estos ajustes en vista previa; la foto sí se procesa al tomarla.")
                   }
               }
-
+          
+              private fun applyPreviewColorMatrix(settings: ColorSettings) {
+                  if (Build.VERSION.SDK_INT < 31) return
+                  val sat = settings.saturation
+                  val contrast = settings.contrast
+                  val invSat = 1f - sat
+                  val rw = 0.213f
+                  val gw = 0.715f
+                  val bw = 0.072f
+                  val offset = 128f * (1f - contrast)
+                  val matrix = ColorMatrix(floatArrayOf(
+                      contrast * (invSat * rw + sat), contrast * (invSat * gw), contrast * (invSat * bw), 0f,
+                      offset + settings.redWarmth,
+                      contrast * (invSat * rw), contrast * (invSat * gw + sat), contrast * (invSat * bw), 0f,
+                      offset + settings.greenWarmth,
+                      contrast * (invSat * rw), contrast * (invSat * gw), contrast * (invSat * bw + sat), 0f,
+                      offset + settings.blueWarmth,
+                      0f, 0f, 0f, 1f, 0f
+                  ))
+                  try {
+                      previewView.setRenderEffect(
+                          RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(matrix))
+                      )
+                      previewView.invalidate()
+                      previewView.postInvalidateOnAnimation()
+                  } catch (error: Exception) {
+                      previewView.setRenderEffect(null)
+                      warnPreviewOnce("No se pudo aplicar el color en vivo; la foto sí se procesa al tomarla.")
+                  }
+              }
+          
+              private fun warnPreviewOnce(message: String) {
+                  if (previewWarningShown) return
+                  previewWarningShown = true
+                  previewView.post {
+                      Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                  }
+              }
+          
               private fun startCamera() {
                   val future = ProcessCameraProvider.getInstance(this)
                   future.addListener({
@@ -421,7 +471,7 @@ jobs:
                       }
                   }, ContextCompat.getMainExecutor(this))
               }
-
+          
               private fun bindCamera() {
                   val provider = cameraProvider ?: return
                   try {
@@ -447,12 +497,12 @@ jobs:
                       Toast.makeText(this, "Error al cambiar de cámara.", Toast.LENGTH_LONG).show()
                   }
               }
-
+          
               private fun switchCamera() {
                   isFrontCamera = !isFrontCamera
                   bindCamera()
               }
-
+          
               private fun changeExposure(delta: Int) {
                   val active = camera ?: return
                   val state = active.cameraInfo.exposureState
@@ -466,7 +516,7 @@ jobs:
                   )
                   active.cameraControl.setExposureCompensationIndex(target)
               }
-
+          
               private fun flashScreen() {
                   shutterOverlay.animate().cancel()
                   shutterOverlay.alpha = 1f
@@ -479,7 +529,7 @@ jobs:
                       }.start()
                   }, 120)
               }
-
+          
               private fun takePhoto() {
                   val capture = imageCapture ?: run {
                       Toast.makeText(this, "La cámara todavía está iniciando.", Toast.LENGTH_SHORT).show()
@@ -501,7 +551,7 @@ jobs:
                                       inMutable = true
                                   }
                               ) ?: throw IllegalStateException("No se pudo leer la imagen")
-
+          
                               if (image.imageInfo.rotationDegrees != 0) {
                                   val matrix = Matrix().apply {
                                       postRotate(image.imageInfo.rotationDegrees.toFloat())
@@ -515,7 +565,7 @@ jobs:
                                           .also { rotated.recycle() }
                                           ?: throw IllegalStateException("No se pudo girar la foto")
                               }
-
+          
                               enhance(bitmap!!, photoSettings)
                               val uri = saveImage(bitmap!!)
                               runOnUiThread {
@@ -544,7 +594,7 @@ jobs:
                               image.close()
                           }
                       }
-
+          
                       override fun onError(exception: ImageCaptureException) {
                           runOnUiThread {
                               Toast.makeText(this@MainActivity, "No se pudo tomar la foto.", Toast.LENGTH_SHORT).show()
@@ -552,7 +602,7 @@ jobs:
                       }
                   })
               }
-
+          
               private fun enhance(bitmap: Bitmap, settings: ColorSettings) {
                   val sat = settings.saturation
                   val contrast = settings.contrast
@@ -566,11 +616,11 @@ jobs:
                           val g = Color.green(color).toFloat()
                           val b = Color.blue(color).toFloat()
                           val gray = 0.213f * r + 0.715f * g + 0.072f * b
-
+          
                           val nr = (gray + (r - gray) * sat) * contrast + contrastOffset + settings.redWarmth
                           val ng = (gray + (g - gray) * sat) * contrast + contrastOffset + settings.greenWarmth
                           var nb = (gray + (b - gray) * sat) * contrast + contrastOffset + settings.blueWarmth
-
+          
                           // Reduce only strong highlights; midtones and shadows stay nearly unchanged.
                           val peak = (0.2126f * nr + 0.7152f * ng + 0.0722f * nb).coerceIn(0f, 255f)
                           val highlightMask = ((peak - 150f) / 95f).coerceIn(0f, 1f)
@@ -578,11 +628,11 @@ jobs:
                           val compressedPeak = peak -
                               (peak - 178f).coerceAtLeast(0f) * settings.highlightReduction * smoothMask * 0.78f
                           val scale = if (peak > 0.01f) compressedPeak / peak else 1f
-
+          
                           val adjustedRed = (nr * scale).toInt().coerceIn(0, 255)
                           val adjustedGreen = (ng * scale).toInt().coerceIn(0, 255)
                           val adjustedBlue = (nb * scale).toInt().coerceIn(0, 255)
-
+          
                           row[x] = Color.argb(
                               Color.alpha(color),
                               adjustedRed,
@@ -593,7 +643,7 @@ jobs:
                       bitmap.setPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1)
                   }
               }
-
+          
               private fun saveImage(bitmap: Bitmap): Uri? {
                   val values = ContentValues().apply {
                       put(
@@ -622,7 +672,7 @@ jobs:
                   }
                   return uri
               }
-
+          
               private fun openLastPhoto() {
                   val uri = lastPhoto ?: run {
                       Toast.makeText(this, "Toma una foto para verla aquí.", Toast.LENGTH_SHORT).show()
@@ -638,7 +688,7 @@ jobs:
                       Toast.makeText(this, "No hay una app para abrir la foto.", Toast.LENGTH_SHORT).show()
                   }
               }
-
+          
               private companion object {
                   const val PREVIEW_SHADER = """
                       uniform shader input;
@@ -648,7 +698,7 @@ jobs:
                       uniform float greenWarmth;
                       uniform float blueWarmth;
                       uniform float highlightReduction;
-
+          
                       half4 main(float2 p) {
                           half4 color = input.eval(p);
                           float3 rgb = float3(color.r, color.g, color.b);
@@ -656,19 +706,20 @@ jobs:
                           rgb = float3(gray) + (rgb - float3(gray)) * saturation;
                           rgb = (rgb - float3(0.5)) * contrast + float3(0.5);
                           rgb += float3(redWarmth, greenWarmth, blueWarmth);
-                          float lum = dot(rgb, float3(0.213, 0.715, 0.072));
-                          float mask = smoothstep(0.59, 0.96, lum);
-                          float target = 0.70;
-                          float compressedLum = lum - max(lum - target, 0.0) * highlightReduction * mask * 0.78;
-                          rgb *= compressedLum / max(lum, 0.001);
+                          float peak = clamp(dot(rgb, float3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+                          float highlightMask = clamp((peak - (150.0 / 255.0)) / (95.0 / 255.0), 0.0, 1.0);
+                          float smoothMask = highlightMask * highlightMask * (3.0 - 2.0 * highlightMask);
+                          float compressedPeak = peak - max(peak - (178.0 / 255.0), 0.0) * highlightReduction * smoothMask * 0.78;
+                          float scale = peak > (0.01 / 255.0) ? compressedPeak / peak : 1.0;
+                          rgb *= scale;
                           return half4(clamp(rgb, 0.0, 1.0), color.a);
                       }
                   """
               }
-
+          
               private fun dp(value: Int): Int =
                   (value * resources.displayMetrics.density).toInt()
-
+          
               override fun onDestroy() {
                   super.onDestroy()
                   if (::cameraExecutor.isInitialized) cameraExecutor.shutdown()
@@ -705,3 +756,18 @@ jobs:
           name: PokeCam-Android
           path: source/PokeCam/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Publicar prerelease con APK
+        if: github.ref == 'refs/heads/live-preview-fix-2026'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: live-preview-fix-2026-v${{ github.run_number }}
+          name: PokeCam - Vista previa en vivo - v${{ github.run_number }}
+          prerelease: true
+          draft: false
+          generate_release_notes: false
+          body: |
+            Prerelease independiente para validar la vista previa en vivo de PokeCam.
+
+            Mantiene el flujo original de cámara y captura. El APK se construyó con la variante debug estándar de Android Gradle; no se desactiva ni se elude Play Protect.
+          files: source/PokeCam/app/build/outputs/apk/debug/app-debug.apk
