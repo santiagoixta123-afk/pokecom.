@@ -63,7 +63,8 @@ class MainActivity : AppCompatActivity() {
     private var cameraProvider: ProcessCameraProvider? = null
     private var isFrontCamera = false
     private var currentZoom = 1f
-    private var saturation = 2.5f
+    // Start close to the unprocessed camera image; the optional slider adds strength.
+    private var saturation = 1f
     private var highlightReduction = 0f
     private var lastPhoto: Uri? = null
     private var previewWarningShown = false
@@ -89,7 +90,7 @@ class MainActivity : AppCompatActivity() {
         val highlightReduction: Float
     )
 
-    private val selectedModes = mutableSetOf(Mode.SATURADO)
+    private val selectedModes = mutableSetOf(Mode.NATURAL)
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -218,7 +219,7 @@ class MainActivity : AppCompatActivity() {
 
         val satBar = SeekBar(this).apply {
             max = 100
-            progress = 100
+            progress = 0
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     saturation = 1f + progress / 100f * 1.5f
@@ -759,6 +760,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Crop stills to the exact aspect ratio of the visible PreviewView (FILL_CENTER). */
+    private fun cropToPreviewFrame(source: Bitmap): Bitmap {
+        val vw = previewView.width
+        val vh = previewView.height
+        if (vw <= 0 || vh <= 0) return source
+        val targetRatio = vw.toFloat() / vh.toFloat()
+        val sourceRatio = source.width.toFloat() / source.height.toFloat()
+        if (kotlin.math.abs(sourceRatio - targetRatio) < 0.01f) return source
+        val cropWidth: Int
+        val cropHeight: Int
+        if (sourceRatio > targetRatio) {
+            cropHeight = source.height
+            cropWidth = (source.height * targetRatio).toInt().coerceIn(1, source.width)
+        } else {
+            cropWidth = source.width
+            cropHeight = (source.width / targetRatio).toInt().coerceIn(1, source.height)
+        }
+        val left = (source.width - cropWidth) / 2
+        val top = (source.height - cropHeight) / 2
+        val cropped = Bitmap.createBitmap(source, left, top, cropWidth, cropHeight)
+        if (cropped !== source) source.recycle()
+        return cropped
+    }
+
     private fun decodeStackImage(jpeg: ByteArray, rotation: Int): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
@@ -770,12 +795,14 @@ class MainActivity : AppCompatActivity() {
             inPreferredConfig = Bitmap.Config.ARGB_8888
             inMutable = true
         }) ?: throw IllegalStateException("No se pudo decodificar la foto")
-        if (rotation % 360 == 0) return decoded
-        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height,
-            Matrix().apply { postRotate(rotation.toFloat()) }, true)
-        if (rotated !== decoded) decoded.recycle()
-        return if (rotated.isMutable) rotated else rotated.copy(Bitmap.Config.ARGB_8888, true)
-            .also { rotated.recycle() } ?: throw IllegalStateException("No se pudo orientar la foto")
+        val oriented = if (rotation % 360 == 0) decoded else {
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height,
+                Matrix().apply { postRotate(rotation.toFloat()) }, true)
+            if (rotated !== decoded) decoded.recycle()
+            if (rotated.isMutable) rotated else rotated.copy(Bitmap.Config.ARGB_8888, true)
+                .also { rotated.recycle() } ?: throw IllegalStateException("No se pudo orientar la foto")
+        }
+        return cropToPreviewFrame(oriented)
     }
 
     // Estimate a small global translation before local sharpness fusion to reduce hand-shake ghosts.
@@ -898,6 +925,7 @@ class MainActivity : AppCompatActivity() {
                                 ?: throw IllegalStateException("No se pudo girar la foto")
                     }
 
+                    bitmap = cropToPreviewFrame(bitmap!!)
                     enhance(bitmap!!, photoSettings)
                     val uri = saveImage(bitmap!!)
                     runOnUiThread {
