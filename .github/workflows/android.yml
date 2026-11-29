@@ -65,6 +65,7 @@ jobs:
           import android.provider.MediaStore
           import android.view.Gravity
           import android.view.View
+          import android.view.TextureView
           import android.widget.Button
           import android.widget.FrameLayout
           import android.widget.ImageView
@@ -400,9 +401,10 @@ jobs:
                           shader.setFloatUniform("greenWarmth", settings.greenWarmth / 255f)
                           shader.setFloatUniform("blueWarmth", settings.blueWarmth / 255f)
                           shader.setFloatUniform("highlightReduction", settings.highlightReduction)
-                          previewView.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "input"))
-                          previewView.invalidate()
-                          previewView.postInvalidateOnAnimation()
+                          val target = previewEffectTarget()
+                          target.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "input"))
+                          target.invalidate()
+                          target.postInvalidateOnAnimation()
                           return
                       } catch (error: Exception) {
                           // Keep the live image usable if this GPU/OS cannot compile the runtime shader.
@@ -417,9 +419,18 @@ jobs:
                           warnPreviewOnce("En esta versión de Android, bajar reflejos se aplica al guardar; el resto se previsualiza.")
                       }
                   } else {
-                      previewView.setRenderEffect(null)
+                      // RenderEffect does not exist before API 31; leave the camera view untouched.
                       warnPreviewOnce("Android no permite estos ajustes en vista previa; la foto sí se procesa al tomarla.")
                   }
+              }
+          
+              private fun previewEffectTarget(): View {
+                  for (index in 0 until previewView.childCount) {
+                      val child = previewView.getChildAt(index)
+                      if (child is TextureView) return child
+                  }
+                  // CameraX may not have attached its TextureView yet; the parent is a safe fallback.
+                  return previewView
               }
           
               private fun applyPreviewColorMatrix(settings: ColorSettings) {
@@ -441,13 +452,14 @@ jobs:
                       0f, 0f, 0f, 1f, 0f
                   ))
                   try {
-                      previewView.setRenderEffect(
+                      val target = previewEffectTarget()
+                      target.setRenderEffect(
                           RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(matrix))
                       )
-                      previewView.invalidate()
-                      previewView.postInvalidateOnAnimation()
+                      target.invalidate()
+                      target.postInvalidateOnAnimation()
                   } catch (error: Exception) {
-                      previewView.setRenderEffect(null)
+                      previewEffectTarget().setRenderEffect(null)
                       warnPreviewOnce("No se pudo aplicar el color en vivo; la foto sí se procesa al tomarla.")
                   }
               }
@@ -493,6 +505,7 @@ jobs:
                       camera = provider.bindToLifecycle(this, selector, preview, imageCapture)
                       currentZoom = 1f
                       camera?.cameraControl?.setZoomRatio(1f)
+                      previewView.post { updatePreviewEffect() }
                   } catch (_: Exception) {
                       Toast.makeText(this, "Error al cambiar de cámara.", Toast.LENGTH_LONG).show()
                   }
@@ -769,5 +782,5 @@ jobs:
           body: |
             Prerelease independiente para validar la vista previa en vivo de PokeCam.
 
-            Mantiene el flujo original de cámara y captura. El APK se construyó con la variante debug estándar de Android Gradle; no se desactiva ni se elude Play Protect.
+            Mantiene el flujo original de cámara y captura. La vista previa necesita validación visual en un teléfono, incluida la Galaxy A36 5G; el build de Actions no sustituye esa prueba. El APK se construyó con la variante debug estándar de Android Gradle; no se desactiva ni se elude Play Protect.
           files: source/PokeCam/app/build/outputs/apk/debug/app-debug.apk
