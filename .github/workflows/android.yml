@@ -1,1035 +1,1439 @@
-package com.sandtrux.pokecam
-
-import android.Manifest
-import android.content.ContentValues
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Color
-import android.graphics.Matrix
-import android.graphics.RenderEffect
-import android.graphics.RuntimeShader
-import android.net.Uri
-import android.os.Build
-import android.os.Bundle
-import android.provider.MediaStore
-import android.view.Gravity
-import android.view.View
-import android.widget.Button
-import android.widget.FrameLayout
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.SeekBar
-import android.widget.TextView
-import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.core.Camera
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageCapture
-import androidx.camera.core.ImageCaptureException
-import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
-import androidx.core.content.ContextCompat
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import kotlin.math.min
-
-class MainActivity : AppCompatActivity() {
-    private lateinit var previewView: PreviewView
-    private lateinit var cameraExecutor: ExecutorService
-    private lateinit var drawer: LinearLayout
-    private lateinit var modeRow: LinearLayout
-    private lateinit var thumbnail: ImageView
-    private lateinit var shutterOverlay: View
-    private lateinit var saturationLabel: TextView
-    private lateinit var zoomLabel: TextView
-
-    private var imageCapture: ImageCapture? = null
-    private var camera: Camera? = null
-    private var cameraProvider: ProcessCameraProvider? = null
-    private var isFrontCamera = false
-    private var currentZoom = 1f
-    private var saturation = 0.35f
-    private var highlightReduction = 0f
-    private var lastPhoto: Uri? = null
-
-    private enum class Mode(val label: String) {
-        NATURAL("Natural"),
-        VIVIDO("Vívido"),
-        HDR("HDR · 1 toma"),
-        CALIDO("Cálido")
-    }
-
-    private data class ColorSettings(
-        val colorStrength: Float,
-        val naturalBalance: Float,
-        val vividStrength: Float,
-        val hdrStrength: Float,
-        val redWarmth: Float,
-        val greenWarmth: Float,
-        val blueWarmth: Float
-    )
-
-    // Perfiles independientes: se pueden combinar. Natural es el punto de partida.
-    private val selectedModes = mutableSetOf(Mode.NATURAL)
-
-    private val permissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) {
-                startCamera()
-            } else {
-                Toast.makeText(
-                    this,
-                    "Hace falta permiso de cámara.",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        window.statusBarColor = Color.BLACK
-        window.navigationBarColor = Color.BLACK
-        cameraExecutor = Executors.newSingleThreadExecutor()
-        buildInterface()
-
-        if (
-            ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.CAMERA
-            ) == PackageManager.PERMISSION_GRANTED
-        ) {
-            startCamera()
-        } else {
-            permissionLauncher.launch(Manifest.permission.CAMERA)
-        }
-    }
-
-    private fun buildInterface() {
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-        }
-
-        previewView = PreviewView(this).apply {
-            scaleType = PreviewView.ScaleType.FILL_CENTER
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-        }
-        root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
-
-        val top = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = rounded(0x990C0D10.toInt(), 22)
-        }
-
-        val brand = TextView(this).apply {
-            text = "POKECAM  ·  Cámara"
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        top.addView(brand, LinearLayout.LayoutParams(0, dp(42), 1f))
-        top.addView(
-            smallButton("⚙ Ajustes") { toggleDrawer() },
-            LinearLayout.LayoutParams(-2, dp(42))
-        )
-
-        root.addView(
-            top,
-            FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
-                setMargins(dp(12), dp(12), dp(12), 0)
-            }
-        )
-
-        drawer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = rounded(0xE8191B20.toInt(), 22)
-            visibility = View.GONE
-            elevation = dp(14).toFloat()
-        }
-
-        modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(dp(5), dp(4), dp(5), dp(4))
-            background = rounded(0xCC111216.toInt(), 20)
-        }
-
-        Mode.values().forEach { mode ->
-            val button = smallButton(mode.label) {
-                setMode(mode)
-            }
-            button.tag = mode
-            button.textSize = 11f
-            modeRow.addView(
-                button,
-                LinearLayout.LayoutParams(0, dp(38), 1f).apply {
-                    setMargins(dp(2), 0, dp(2), 0)
-                }
-            )
-        }
-
-        root.addView(
-            modeRow,
-            FrameLayout.LayoutParams(-1, dp(46), Gravity.TOP).apply {
-                setMargins(dp(12), dp(64), dp(12), 0)
-            }
-        )
-
-        saturationLabel = TextView(this).apply {
-            text = "Intensidad de color 35%"
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            gravity = Gravity.CENTER
-        }
-        drawer.addView(
-            saturationLabel,
-            LinearLayout.LayoutParams(-1, dp(24))
-        )
-
-        val satBar = SeekBar(this).apply {
-            max = 100
-            progress = 35
-            setOnSeekBarChangeListener(
-                object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(
-                        seekBar: SeekBar?,
-                        progress: Int,
-                        fromUser: Boolean
-                    ) {
-                        saturation = progress / 100f
-                        saturationLabel.text =
-                            "Intensidad de color $progress%"
-                        updatePreviewEffect()
-                    }
-
-                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                    override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-                }
-            )
-        }
-        drawer.addView(satBar, LinearLayout.LayoutParams(-1, dp(34)))
-
-        val highlightLabel = TextView(this).apply {
-            text = "Compresión de luces 0%"
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            gravity = Gravity.CENTER
-        }
-        drawer.addView(
-            highlightLabel,
-            LinearLayout.LayoutParams(-1, dp(24))
-        )
-
-        val highlightBar = SeekBar(this).apply {
-            max = 100
-            progress = 0
-            setOnSeekBarChangeListener(
-                object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(
-                        seekBar: SeekBar?,
-                        progress: Int,
-                        fromUser: Boolean
-                    ) {
-                        highlightReduction = progress / 100f
-                        highlightLabel.text =
-                            "Compresión de luces $progress%"
-                        updatePreviewEffect()
-                    }
-
-                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                    override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-                }
-            )
-        }
-        drawer.addView(
-            highlightBar,
-            LinearLayout.LayoutParams(-1, dp(34))
-        )
-
-        zoomLabel = TextView(this).apply {
-            text = "Zoom 1.0× · máximo 2×"
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            gravity = Gravity.CENTER
-        }
-        drawer.addView(zoomLabel, LinearLayout.LayoutParams(-1, dp(22)))
-
-        val zoomBar = SeekBar(this).apply {
-            max = 100
-            progress = 0
-            setOnSeekBarChangeListener(
-                object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(
-                        seekBar: SeekBar?,
-                        progress: Int,
-                        fromUser: Boolean
-                    ) {
-                        val deviceMax =
-                            camera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1f
-                        val maxZoom = min(deviceMax, 2f)
-                        val ratio = 1f + (maxZoom - 1f) * progress / 100f
-                        currentZoom = ratio
-                        camera?.cameraControl?.setZoomRatio(ratio)
-                        zoomLabel.text =
-                            "Zoom %.1f× · máximo 2×".format(Locale.US, ratio)
-                    }
-
-                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                    override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-                }
-            )
-        }
-        drawer.addView(zoomBar, LinearLayout.LayoutParams(-1, dp(32)))
-
-        val exposureRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-
-        exposureRow.addView(
-            smallButton("EV −") { changeExposure(-1) },
-            LinearLayout.LayoutParams(0, dp(38), 1f).apply {
-                setMargins(dp(4), 0, dp(4), 0)
-            }
-        )
-
-        exposureRow.addView(
-            smallButton("EV +") { changeExposure(1) },
-            LinearLayout.LayoutParams(0, dp(38), 1f).apply {
-                setMargins(dp(4), 0, dp(4), 0)
-            }
-        )
-
-        drawer.addView(
-            exposureRow,
-            LinearLayout.LayoutParams(-1, dp(42))
-        )
-
-        root.addView(
-            drawer,
-            FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
-                setMargins(dp(12), 0, dp(12), dp(105))
-            }
-        )
-
-        val dock = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(22), dp(8), dp(22), dp(12))
-            background = rounded(0xD90C0D10.toInt(), 28)
-        }
-
-        thumbnail = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = rounded(0xFF35363B.toInt(), 14)
-            clipToOutline = true
-            setOnClickListener { openLastPhoto() }
-            contentDescription = "Abrir última foto"
-        }
-        dock.addView(
-            thumbnail,
-            LinearLayout.LayoutParams(dp(48), dp(48))
-        )
-
-        dock.addView(
-            View(this),
-            LinearLayout.LayoutParams(0, dp(1), 1f)
-        )
-
-        val captureButton = TextView(this).apply {
-            text = "●"
-            textSize = 30f
-            gravity = Gravity.CENTER
-            setTextColor(0xFF17181B.toInt())
-            background = rounded(Color.WHITE, 50)
-            elevation = dp(4).toFloat()
-            setOnClickListener { takePhoto() }
-            contentDescription = "Tomar foto"
-        }
-        dock.addView(
-            captureButton,
-            LinearLayout.LayoutParams(dp(68), dp(68))
-        )
-
-        dock.addView(
-            View(this),
-            LinearLayout.LayoutParams(0, dp(1), 1f)
-        )
-
-        val flipButton = smallButton("↻") { switchCamera() }
-        flipButton.textSize = 24f
-        dock.addView(
-            flipButton,
-            LinearLayout.LayoutParams(dp(52), dp(48))
-        )
-
-        root.addView(
-            dock,
-            FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
-                setMargins(dp(12), 0, dp(12), dp(10))
-            }
-        )
-
-        shutterOverlay = View(this).apply {
-            setBackgroundColor(Color.BLACK)
-            visibility = View.GONE
-            alpha = 1f
-            isClickable = false
-        }
-        root.addView(shutterOverlay, FrameLayout.LayoutParams(-1, -1))
-
-        setContentView(root)
-        updateModeButtons()
-        updatePreviewEffect()
-    }
-
-    private fun rounded(
-        color: Int,
-        radiusDp: Int
-    ) = android.graphics.drawable.GradientDrawable().apply {
-        setColor(color)
-        cornerRadius = dp(radiusDp).toFloat()
-    }
-
-    private fun smallButton(
-        label: String,
-        action: () -> Unit
-    ) = Button(this).apply {
-        text = label
-        isAllCaps = false
-        textSize = 13f
-        setTextColor(Color.WHITE)
-        background = rounded(0xCC303238.toInt(), 18)
-        setPadding(dp(8), 0, dp(8), 0)
-        setOnClickListener { action() }
-    }
-
-    private fun toggleDrawer() {
-        drawer.visibility =
-            if (drawer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-    }
-
-    private fun setMode(mode: Mode) {
-        if (!selectedModes.add(mode)) {
-            selectedModes.remove(mode)
-        }
-        updateModeButtons()
-        updatePreviewEffect()
-    }
-
-    private fun updateModeButtons() {
-        if (!::modeRow.isInitialized) return
-        val row = modeRow
-
-        for (i in 0 until row.childCount) {
-            val button = row.getChildAt(i) as Button
-            val selected = button.tag in selectedModes
-            button.background = rounded(
-                if (selected) 0xFFB77724.toInt()
-                else 0xCC303238.toInt(),
-                18
-            )
-        }
-    }
-
-    private fun currentColorSettings(): ColorSettings {
-        val natural =
-            if (Mode.NATURAL in selectedModes) 1f else 0f
-        val vivid =
-            if (Mode.VIVIDO in selectedModes) saturation else 0f
-        val hdr = maxOf(
-            highlightReduction,
-            if (Mode.HDR in selectedModes) 0.70f else 0f
-        )
-        val warm = Mode.CALIDO in selectedModes
-
-        return ColorSettings(
-            colorStrength = saturation,
-            naturalBalance = natural,
-            vividStrength = vivid,
-            hdrStrength = hdr,
-            redWarmth = if (warm) 7f else 0f,
-            greenWarmth = if (warm) 2f else 0f,
-            blueWarmth = if (warm) -4f else 0f
-        )
-    }
-
-    private fun updatePreviewEffect() {
-        if (!::previewView.isInitialized) return
-        val settings = currentColorSettings()
-
-        if (Build.VERSION.SDK_INT >= 33) {
-            try {
-                val shader = RuntimeShader(PREVIEW_SHADER)
-                shader.setFloatUniform(
-                    "colorStrength",
-                    settings.colorStrength
-                )
-                shader.setFloatUniform(
-                    "naturalBalance",
-                    settings.naturalBalance
-                )
-                shader.setFloatUniform(
-                    "vividStrength",
-                    settings.vividStrength
-                )
-                shader.setFloatUniform(
-                    "hdrStrength",
-                    settings.hdrStrength
-                )
-                shader.setFloatUniform(
-                    "redWarmth",
-                    settings.redWarmth / 255f
-                )
-                shader.setFloatUniform(
-                    "greenWarmth",
-                    settings.greenWarmth / 255f
-                )
-                shader.setFloatUniform(
-                    "blueWarmth",
-                    settings.blueWarmth / 255f
-                )
-                previewView.setRenderEffect(
-                    RenderEffect.createRuntimeShaderEffect(
-                        shader,
-                        "input"
-                    )
-                )
-            } catch (_: Exception) {
-                previewView.setRenderEffect(null)
-            }
-        } else if (Build.VERSION.SDK_INT >= 31) {
-            // En Android anterior, la cámara se ve normal en la previsualización.
-            previewView.setRenderEffect(null)
-        }
-    }
-
-    private fun startCamera() {
-        val future = ProcessCameraProvider.getInstance(this)
-        future.addListener({
-            try {
-                cameraProvider = future.get()
-                bindCamera()
-            } catch (_: Exception) {
-                Toast.makeText(
-                    this,
-                    "No pude iniciar la cámara.",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun bindCamera() {
-        val provider = cameraProvider ?: return
-
-        try {
-            val selector =
-                if (isFrontCamera) CameraSelector.DEFAULT_FRONT_CAMERA
-                else CameraSelector.DEFAULT_BACK_CAMERA
-
-            if (!provider.hasCamera(selector)) {
-                isFrontCamera = false
-                Toast.makeText(
-                    this,
-                    "Esa cámara no está disponible.",
-                    Toast.LENGTH_SHORT
-                ).show()
-                return
-            }
-
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(previewView.surfaceProvider)
-            }
-
-            imageCapture = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                .setTargetRotation(previewView.display.rotation)
-                .build()
-
-            provider.unbindAll()
-            camera = provider.bindToLifecycle(
-                this,
-                selector,
-                preview,
-                imageCapture
-            )
-            currentZoom = 1f
-            camera?.cameraControl?.setZoomRatio(1f)
-        } catch (_: Exception) {
-            Toast.makeText(
-                this,
-                "Error al cambiar de cámara.",
-                Toast.LENGTH_LONG
-            ).show()
-        }
-    }
-
-    private fun switchCamera() {
-        isFrontCamera = !isFrontCamera
-        bindCamera()
-    }
-
-    private fun changeExposure(delta: Int) {
-        val active = camera ?: return
-        val state = active.cameraInfo.exposureState
-
-        if (!state.isExposureCompensationSupported) {
-            Toast.makeText(
-                this,
-                "Este teléfono no permite ajustar EV desde la app.",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-
-        val target = (
-            state.exposureCompensationIndex + delta
-        ).coerceIn(
-            state.exposureCompensationRange.lower,
-            state.exposureCompensationRange.upper
-        )
-
-        active.cameraControl.setExposureCompensationIndex(target)
-    }
-
-    private fun flashScreen() {
-        shutterOverlay.animate().cancel()
-        shutterOverlay.alpha = 1f
-        shutterOverlay.visibility = View.VISIBLE
-
-        shutterOverlay.postDelayed({
-            if (isFinishing || isDestroyed) return@postDelayed
-
-            shutterOverlay.animate()
-                .alpha(0f)
-                .setDuration(380)
-                .withEndAction {
-                    shutterOverlay.visibility = View.GONE
-                    shutterOverlay.alpha = 1f
-                }
-                .start()
-        }, 120)
-    }
-
-    private fun takePhoto() {
-        val capture = imageCapture ?: run {
-            Toast.makeText(
-                this,
-                "La cámara todavía está iniciando.",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-
-        flashScreen()
-        val photoSettings = currentColorSettings()
-
-        capture.takePicture(
-            cameraExecutor,
-            object : ImageCapture.OnImageCapturedCallback() {
-                override fun onCaptureSuccess(image: ImageProxy) {
-                    var bitmap: Bitmap? = null
-
-                    try {
-                        val buffer = image.planes[0].buffer
-                        val bytes = ByteArray(buffer.remaining())
-                        buffer.get(bytes)
-
-                        bitmap = BitmapFactory.decodeByteArray(
-                            bytes,
-                            0,
-                            bytes.size,
-                            BitmapFactory.Options().apply {
-                                inPreferredConfig = Bitmap.Config.ARGB_8888
-                                inMutable = true
-                            }
-                        ) ?: throw IllegalStateException(
-                            "No se pudo leer la imagen"
-                        )
-
-                        if (image.imageInfo.rotationDegrees != 0) {
-                            val matrix = Matrix().apply {
-                                postRotate(
-                                    image.imageInfo.rotationDegrees.toFloat()
-                                )
-                            }
-
-                            val rotated = Bitmap.createBitmap(
-                                bitmap,
-                                0,
-                                0,
-                                bitmap.width,
-                                bitmap.height,
-                                matrix,
-                                true
-                            )
-
-                            if (rotated !== bitmap) {
-                                bitmap.recycle()
-                            }
-
-                            bitmap = if (rotated.isMutable) {
-                                rotated
-                            } else {
-                                rotated.copy(
-                                    Bitmap.Config.ARGB_8888,
-                                    true
-                                ).also {
-                                    rotated.recycle()
-                                } ?: throw IllegalStateException(
-                                    "No se pudo girar la foto"
-                                )
-                            }
-                        }
-
-                        enhance(bitmap!!, photoSettings)
-                        val uri = saveImage(bitmap!!)
-
-                        runOnUiThread {
-                            if (uri != null) {
-                                lastPhoto = uri
-                                thumbnail.setImageURI(uri)
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "Foto guardada en Pictures/PokeCam",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            } else {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "No se pudo guardar la foto.",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-                    } catch (_: Exception) {
-                        runOnUiThread {
-                            Toast.makeText(
-                                this@MainActivity,
-                                "No se pudo procesar la foto.",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    } catch (_: OutOfMemoryError) {
-                        runOnUiThread {
-                            Toast.makeText(
-                                this@MainActivity,
-                                "La foto es demasiado grande para procesarla.",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    } finally {
-                        bitmap?.let {
-                            if (!it.isRecycled) it.recycle()
-                        }
-                        image.close()
-                    }
-                }
-
-                override fun onError(exception: ImageCaptureException) {
-                    runOnUiThread {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "No se pudo tomar la foto.",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                }
-            }
-        )
-    }
-
-    private fun enhance(bitmap: Bitmap, settings: ColorSettings) {
-        val width = bitmap.width
-        val height = bitmap.height
-        if (width <= 0 || height <= 0) return
-        val row = IntArray(width)
-
-        for (y in 0 until height) {
-            bitmap.getPixels(row, 0, width, 0, y, width, 1)
-
-            for (x in row.indices) {
-                val color = row[x]
-                val r0 = Color.red(color) / 255f
-                val g0 = Color.green(color) / 255f
-                val b0 = Color.blue(color) / 255f
-
-                val luma = (
-                    0.213f * r0 +
-                    0.715f * g0 +
-                    0.072f * b0
-                ).coerceIn(0f, 1f)
-
-                val cr = r0 - luma
-                val cg = g0 - luma
-                val cb = b0 - luma
-                val chroma = maxOf(
-                    kotlin.math.abs(cr),
-                    kotlin.math.abs(cg),
-                    kotlin.math.abs(cb)
-                )
-
-                // Natural suaviza los colores que ya son muy fuertes.
-                // Vívido potencia más los colores apagados que los intensos.
-                val alreadyStrong = smoothStep(0.10f, 0.48f, chroma)
-                val naturalScale =
-                    1f - settings.naturalBalance * 0.12f * alreadyStrong
-                val vividScale =
-                    1f + settings.vividStrength * 0.38f *
-                    (1f - alreadyStrong * 0.72f)
-                val colorScale = naturalScale * vividScale
-
-                var r = luma + cr * colorScale +
-                    settings.redWarmth / 255f
-                var g = luma + cg * colorScale +
-                    settings.greenWarmth / 255f
-                var b = luma + cb * colorScale +
-                    settings.blueWarmth / 255f
-
-                // Comprime el color al límite RGB sin cambiar bruscamente el tono.
-                val outLuma = (
-                    0.213f * r +
-                    0.715f * g +
-                    0.072f * b
-                ).coerceIn(0f, 1f)
-
-                val outCr = r - outLuma
-                val outCg = g - outLuma
-                val outCb = b - outLuma
-                var gamutScale = 1f
-
-                fun limitChroma(value: Float) {
-                    if (value > 0f) {
-                        gamutScale = min(
-                            gamutScale,
-                            (1f - outLuma) / value
-                        )
-                    } else if (value < 0f) {
-                        gamutScale = min(
-                            gamutScale,
-                            (0f - outLuma) / value
-                        )
-                    }
-                }
-
-                limitChroma(outCr)
-                limitChroma(outCg)
-                limitChroma(outCb)
-                gamutScale = gamutScale.coerceIn(0f, 1f)
-
-                r = outLuma + outCr * gamutScale
-                g = outLuma + outCg * gamutScale
-                b = outLuma + outCb * gamutScale
-
-                // Curva tonal de una toma; no recupera datos perdidos por el sensor.
-                val y1 = (
-                    0.213f * r +
-                    0.715f * g +
-                    0.072f * b
-                ).coerceIn(0f, 1f)
-
-                val shadowMask =
-                    1f - smoothStep(0.05f, 0.55f, y1)
-                val highlightMask =
-                    smoothStep(0.55f, 0.98f, y1)
-
-                val shadowLift =
-                    (1f - y1) * 0.10f *
-                    settings.hdrStrength * shadowMask
-
-                val highlightRollOff =
-                    maxOf(y1 - 0.68f, 0f) *
-                    0.72f * settings.hdrStrength * highlightMask
-
-                val mappedY = (
-                    y1 + shadowLift - highlightRollOff
-                ).coerceIn(0f, 1f)
-
-                val toneScale =
-                    if (y1 > 0.001f) mappedY / y1 else 1f
-
-                r = (r * toneScale).coerceIn(0f, 1f)
-                g = (g * toneScale).coerceIn(0f, 1f)
-                b = (b * toneScale).coerceIn(0f, 1f)
-
-                row[x] = Color.argb(
-                    Color.alpha(color),
-                    (r * 255f).toInt().coerceIn(0, 255),
-                    (g * 255f).toInt().coerceIn(0, 255),
-                    (b * 255f).toInt().coerceIn(0, 255)
-                )
-            }
-
-            bitmap.setPixels(row, 0, width, 0, y, width, 1)
-        }
-    }
-
-    private fun smoothStep(
-        edge0: Float,
-        edge1: Float,
-        value: Float
-    ): Float {
-        val t = (
-            (value - edge0) / (edge1 - edge0)
-        ).coerceIn(0f, 1f)
-
-        return t * t * (3f - 2f * t)
-    }
-
-    private fun saveImage(bitmap: Bitmap): Uri? {
-        val values = ContentValues().apply {
-            put(
-                MediaStore.Images.Media.DISPLAY_NAME,
-                "PokeCam_${
-                    SimpleDateFormat(
-                        "yyyyMMdd_HHmmss",
-                        Locale.US
-                    ).format(Date())
-                }.jpg"
-            )
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-
-            if (Build.VERSION.SDK_INT >= 29) {
-                put(
-                    MediaStore.Images.Media.RELATIVE_PATH,
-                    "Pictures/PokeCam"
-                )
-            }
-        }
-
-        val uri = contentResolver.insert(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            values
-        ) ?: return null
-
-        val stream = contentResolver.openOutputStream(uri)
-        if (stream == null) {
-            contentResolver.delete(uri, null, null)
-            return null
-        }
-
-        val ok = try {
-            stream.use {
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 96, it)
-            }
-        } catch (_: Exception) {
-            false
-        }
-
-        if (!ok) {
-            contentResolver.delete(uri, null, null)
-            return null
-        }
-
-        return uri
-    }
-
-    private fun openLastPhoto() {
-        val uri = lastPhoto ?: run {
-            Toast.makeText(
-                this,
-                "Toma una foto para verla aquí.",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-
-        try {
-            startActivity(
-                Intent(Intent.ACTION_VIEW)
-                    .setDataAndType(uri, "image/*")
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            )
-        } catch (_: Exception) {
-            Toast.makeText(
-                this,
-                "No hay una app para abrir la foto.",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-    }
-
-    private companion object {
-        const val PREVIEW_SHADER = """
-            uniform shader input;
-            uniform float colorStrength;
-            uniform float naturalBalance;
-            uniform float vividStrength;
-            uniform float hdrStrength;
-            uniform float redWarmth;
-            uniform float greenWarmth;
-            uniform float blueWarmth;
-
-            half4 main(float2 p) {
-                half4 color = input.eval(p);
-                float3 rgb = float3(color.r, color.g, color.b);
-                float y = clamp(
-                    dot(rgb, float3(0.213, 0.715, 0.072)),
-                    0.0,
-                    1.0
-                );
-                float3 chroma = rgb - float3(y);
-                float amount = max(
-                    max(abs(chroma.r), abs(chroma.g)),
-                    abs(chroma.b)
-                );
-                float alreadyStrong = smoothstep(0.10, 0.48, amount);
-                float naturalScale =
-                    1.0 - naturalBalance * 0.12 * alreadyStrong;
-                float vividScale =
-                    1.0 + vividStrength * colorStrength * 0.38 *
-                    (1.0 - alreadyStrong * 0.72);
-
-                rgb = float3(y) + chroma * naturalScale * vividScale;
-                rgb += float3(redWarmth, greenWarmth, blueWarmth);
-
-                float lum = clamp(
-                    dot(rgb, float3(0.213, 0.715, 0.072)),
-                    0.0,
-                    1.0
-                );
-                float shadowMask =
-                    1.0 - smoothstep(0.05, 0.55, lum);
-                float highlightMask =
-                    smoothstep(0.55, 0.98, lum);
-
-                float shadowLift =
-                    (1.0 - lum) * 0.10 * hdrStrength * shadowMask;
-                float highlightRollOff =
-                    max(lum - 0.68, 0.0) *
-                    0.72 * hdrStrength * highlightMask;
-
-                float mappedLum = clamp(
-                    lum + shadowLift - highlightRollOff,
-                    0.0,
-                    1.0
-                );
-
-                rgb *= mappedLum / max(lum, 0.001);
-                return half4(clamp(rgb, 0.0, 1.0), color.a);
-            }
-        """
-    }
-
-    private fun dp(value: Int): Int =
-        (value * resources.displayMetrics.density).toInt()
-
-    override fun onDestroy() {
-        super.onDestroy()
-        if (::cameraExecutor.isInitialized) {
-            cameraExecutor.shutdown()
-        }
-    }
-}
+name: Build PokeCam APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Preparar Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: 15859902
+
+      - name: Instalar Android SDK 35
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Extraer el proyecto PokeCam
+        run: |
+          test -f "PokeCam-Codigo-Android (1).zip"
+          mkdir -p source
+          unzip -q "PokeCam-Codigo-Android (1).zip" -d source
+          test -f source/PokeCam/gradlew
+          chmod +x source/PokeCam/gradlew
+
+      - name: Habilitar orientación de fotografía horizontal y vertical
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          manifest = Path("source/PokeCam/app/src/main/AndroidManifest.xml")
+          text = manifest.read_text()
+          updated, count = re.subn(
+              r'android:screenOrientation="[^"]+"',
+              'android:screenOrientation="fullSensor"',
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("No se encontró la orientación de MainActivity")
+          manifest.write_text(updated)
+          PY
+
+      - name: Crear cámara con modos combinables, orientación y modo Luna
+
+        run: |
+          cat > source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt <<'KOTLIN'
+          package com.sandtrux.pokecam
+          
+          import android.Manifest
+          import android.content.ContentValues
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.graphics.Matrix
+          import android.graphics.RenderEffect
+          import android.graphics.RuntimeShader
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.view.Gravity
+          import android.view.OrientationEventListener
+          import android.view.Surface
+          import android.view.View
+          import android.widget.Button
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.camera.core.Camera
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageCapture
+          import androidx.camera.core.ImageCaptureException
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.core.Preview
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.view.PreviewView
+          import androidx.core.content.ContextCompat
+          import androidx.core.view.ViewCompat
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.concurrent.ExecutorService
+          import java.util.concurrent.Executors
+          import kotlin.math.min
+          import kotlin.math.roundToInt
+          
+          class MainActivity : AppCompatActivity() {
+              private lateinit var previewView: PreviewView
+              private lateinit var cameraExecutor: ExecutorService
+              private lateinit var drawer: LinearLayout
+              private lateinit var modeRow: LinearLayout
+              private lateinit var thumbnail: ImageView
+              private lateinit var shutterOverlay: View
+              private lateinit var saturationLabel: TextView
+              private lateinit var zoomLabel: TextView
+              private lateinit var zoomBar: SeekBar
+              private lateinit var exposureLabel: TextView
+              private lateinit var moonNotice: TextView
+              private lateinit var settingsButton: Button
+              private lateinit var flipButton: Button
+              private lateinit var captureButton: TextView
+          
+              private var imageCapture: ImageCapture? = null
+              private var camera: Camera? = null
+              private var cameraProvider: ProcessCameraProvider? = null
+              private var isFrontCamera = false
+              private var currentZoom = 1f
+              private var targetRotation = Surface.ROTATION_0
+              private var orientationSensorRotation: Int? = null
+              private var saturation = 0.35f
+              private var highlightReduction = 0f
+              private var moonMode = false
+              private var lastPhoto: Uri? = null
+          
+              private enum class Mode(val label: String) {
+                  NATURAL("Natural"),
+                  VIVIDO("Vívido"),
+                  HDR("HDR · 1 toma"),
+                  CALIDO("Cálido"),
+                  LUNA("Luna")
+              }
+          
+              private data class ColorSettings(
+                  val colorStrength: Float,
+                  val naturalBalance: Float,
+                  val vividStrength: Float,
+                  val hdrStrength: Float,
+                  val redWarmth: Float,
+                  val greenWarmth: Float,
+                  val blueWarmth: Float
+              )
+          
+              // Perfiles independientes: se pueden combinar. Natural es el punto de partida.
+              private val selectedModes = mutableSetOf(Mode.NATURAL)
+          
+              private val orientationListener by lazy(LazyThreadSafetyMode.NONE) {
+                  object : OrientationEventListener(this) {
+                      override fun onOrientationChanged(orientation: Int) {
+                          if (orientation == ORIENTATION_UNKNOWN) return
+                          orientationSensorRotation = when (orientation) {
+                              in 45 until 135 -> Surface.ROTATION_270
+                              in 135 until 225 -> Surface.ROTATION_180
+                              in 225 until 315 -> Surface.ROTATION_90
+                              else -> Surface.ROTATION_0
+                          }
+                          targetRotation = orientationSensorRotation!!
+                          imageCapture?.targetRotation = targetRotation
+                      }
+                  }
+              }
+          
+              private val permissionLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                      if (granted) {
+                          startCamera()
+                      } else {
+                          Toast.makeText(
+                              this,
+                              "Hace falta permiso de cámara.",
+                              Toast.LENGTH_LONG
+                          ).show()
+                      }
+                  }
+          
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = Color.BLACK
+                  window.navigationBarColor = Color.BLACK
+                  cameraExecutor = Executors.newSingleThreadExecutor()
+                  buildInterface()
+          
+                  if (
+                      ContextCompat.checkSelfPermission(
+                          this,
+                          Manifest.permission.CAMERA
+                      ) == PackageManager.PERMISSION_GRANTED
+                  ) {
+                      startCamera()
+                  } else {
+                      permissionLauncher.launch(Manifest.permission.CAMERA)
+                  }
+              }
+          
+              private fun buildInterface() {
+                  val root = FrameLayout(this).apply {
+                      setBackgroundColor(Color.BLACK)
+                  }
+          
+                  previewView = PreviewView(this).apply {
+                      scaleType = PreviewView.ScaleType.FILL_CENTER
+                      implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                  }
+                  root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
+          
+                  val top = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(14), dp(8), dp(14), dp(8))
+                      background = rounded(0x990C0D10.toInt(), 22)
+                  }
+          
+                  val brand = TextView(this).apply {
+                      text = "POKECAM  ·  Cámara"
+                      setTextColor(Color.WHITE)
+                      textSize = 16f
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  top.addView(brand, LinearLayout.LayoutParams(0, dp(42), 1f))
+                  settingsButton = smallButton("⚙ Ajustes") { toggleDrawer() }.apply {
+                      contentDescription = "Ajustes de cámara"
+                      isFocusable = true
+                  }
+                  top.addView(
+                      settingsButton,
+                      LinearLayout.LayoutParams(-2, dp(48))
+                  )
+          
+                  root.addView(
+                      top,
+                      FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
+                          setMargins(dp(12), dp(12), dp(12), 0)
+                      }
+                  )
+          
+                  drawer = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setPadding(dp(14), dp(10), dp(14), dp(10))
+                      background = rounded(0xE8191B20.toInt(), 22)
+                      visibility = View.GONE
+                      elevation = dp(14).toFloat()
+                  }
+          
+                  modeRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER
+                      setPadding(dp(5), dp(4), dp(5), dp(4))
+                      background = rounded(0xCC111216.toInt(), 20)
+                  }
+          
+                  Mode.values().forEach { mode ->
+                      val button = smallButton(mode.label) {
+                          setMode(mode)
+                      }
+                      button.tag = mode
+                      button.textSize = 11f
+                      button.minHeight = dp(48)
+                      button.isFocusable = true
+                      button.contentDescription = when (mode) {
+                          Mode.LUNA -> "Modo Luna: exposición y zoom reales, sin generar cráteres ni detalle"
+                          else -> "Perfil ${mode.label}"
+                      }
+                      modeRow.addView(
+                          button,
+                          LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                              setMargins(dp(2), 0, dp(2), 0)
+                          }
+                      )
+                  }
+          
+                  root.addView(
+                      modeRow,
+                      FrameLayout.LayoutParams(-1, dp(56), Gravity.TOP).apply {
+                          setMargins(dp(12), dp(64), dp(12), 0)
+                      }
+                  )
+          
+                  moonNotice = TextView(this).apply {
+                      text = ""
+                      setTextColor(Color.WHITE)
+                      textSize = 12f
+                      gravity = Gravity.CENTER
+                      setPadding(dp(10), dp(6), dp(10), dp(6))
+                      background = rounded(0xCC111216.toInt(), 14)
+                      visibility = View.GONE
+                      isFocusable = true
+                      importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                  }
+                  root.addView(
+                      moonNotice,
+                      FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
+                          setMargins(dp(12), dp(124), dp(12), 0)
+                      }
+                  )
+          
+                  saturationLabel = TextView(this).apply {
+                      text = "Intensidad de color 35%"
+                      setTextColor(Color.WHITE)
+                      textSize = 13f
+                      gravity = Gravity.CENTER
+                  }
+                  drawer.addView(
+                      saturationLabel,
+                      LinearLayout.LayoutParams(-1, dp(24))
+                  )
+          
+                  val satBar = SeekBar(this).apply {
+                      max = 100
+                      progress = 35
+                      setOnSeekBarChangeListener(
+                          object : SeekBar.OnSeekBarChangeListener {
+                              override fun onProgressChanged(
+                                  seekBar: SeekBar?,
+                                  progress: Int,
+                                  fromUser: Boolean
+                              ) {
+                                  saturation = progress / 100f
+                                  saturationLabel.text =
+                                      "Intensidad de color $progress%"
+                                  seekBar?.let {
+                                      ViewCompat.setStateDescription(
+                                          it,
+                                          "$progress por ciento"
+                                      )
+                                  }
+                                  updatePreviewEffect()
+                              }
+          
+                              override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                              override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                          }
+                      )
+                  }
+                  satBar.id = View.generateViewId()
+                  saturationLabel.setLabelFor(satBar.id)
+                  satBar.contentDescription = "Intensidad de color"
+                  ViewCompat.setStateDescription(satBar, "35 por ciento")
+                  drawer.addView(satBar, LinearLayout.LayoutParams(-1, dp(48)))
+          
+                  val highlightLabel = TextView(this).apply {
+                      text = "Compresión de luces 0%"
+                      setTextColor(Color.WHITE)
+                      textSize = 13f
+                      gravity = Gravity.CENTER
+                  }
+                  drawer.addView(
+                      highlightLabel,
+                      LinearLayout.LayoutParams(-1, dp(24))
+                  )
+          
+                  val highlightBar = SeekBar(this).apply {
+                      max = 100
+                      progress = 0
+                      setOnSeekBarChangeListener(
+                          object : SeekBar.OnSeekBarChangeListener {
+                              override fun onProgressChanged(
+                                  seekBar: SeekBar?,
+                                  progress: Int,
+                                  fromUser: Boolean
+                              ) {
+                                  highlightReduction = progress / 100f
+                                  highlightLabel.text =
+                                      "Compresión de luces $progress%"
+                                  seekBar?.let {
+                                      ViewCompat.setStateDescription(
+                                          it,
+                                          "$progress por ciento"
+                                      )
+                                  }
+                                  updatePreviewEffect()
+                              }
+          
+                              override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                              override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                          }
+                      )
+                  }
+                  highlightBar.id = View.generateViewId()
+                  highlightLabel.setLabelFor(highlightBar.id)
+                  highlightBar.contentDescription = "Compresión de luces"
+                  ViewCompat.setStateDescription(highlightBar, "0 por ciento")
+                  drawer.addView(
+                      highlightBar,
+                      LinearLayout.LayoutParams(-1, dp(48))
+                  )
+          
+                  zoomLabel = TextView(this).apply {
+                      text = "Zoom: esperando los límites de la cámara"
+                      setTextColor(Color.WHITE)
+                      textSize = 13f
+                      gravity = Gravity.CENTER
+                  }
+                  drawer.addView(zoomLabel, LinearLayout.LayoutParams(-1, dp(22)))
+          
+                  zoomBar = SeekBar(this).apply {
+                      max = 100
+                      progress = 0
+                      contentDescription = "Zoom de cámara, limitado por el rango informado por la cámara"
+                      setOnSeekBarChangeListener(
+                          object : SeekBar.OnSeekBarChangeListener {
+                              override fun onProgressChanged(
+                                  seekBar: SeekBar?,
+                                  progress: Int,
+                                  fromUser: Boolean
+                              ) {
+                                  val state = camera?.cameraInfo?.zoomState?.value ?: return
+                                  val minZoom = state.minZoomRatio
+                                  val maxZoom = state.maxZoomRatio
+                                  val ratio = minZoom + (maxZoom - minZoom) * progress / 100f
+                                  setZoomWithinReportedRange(ratio)
+                              }
+          
+                              override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                              override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                          }
+                      )
+                  }
+                  zoomBar.id = View.generateViewId()
+                  zoomLabel.setLabelFor(zoomBar.id)
+                  ViewCompat.setStateDescription(zoomBar, "Esperando límites de la cámara")
+                  drawer.addView(zoomBar, LinearLayout.LayoutParams(-1, dp(48)))
+          
+                  exposureLabel = TextView(this).apply {
+                      text = "Exposición: esperando la cámara"
+                      setTextColor(Color.WHITE)
+                      textSize = 13f
+                      gravity = Gravity.CENTER
+                  }
+                  drawer.addView(exposureLabel, LinearLayout.LayoutParams(-1, dp(22)))
+          
+                  val exposureRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER
+                  }
+          
+                  exposureRow.addView(
+                      smallButton("EV −") { changeExposure(-1) }.apply {
+                          contentDescription = "Reducir exposición, EV menos uno"
+                          minHeight = dp(48)
+                          isFocusable = true
+                      },
+                      LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                          setMargins(dp(4), 0, dp(4), 0)
+                      }
+                  )
+          
+                  exposureRow.addView(
+                      smallButton("EV +") { changeExposure(1) }.apply {
+                          contentDescription = "Aumentar exposición, EV más uno"
+                          minHeight = dp(48)
+                          isFocusable = true
+                      },
+                      LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                          setMargins(dp(4), 0, dp(4), 0)
+                      }
+                  )
+          
+                  drawer.addView(
+                      exposureRow,
+                      LinearLayout.LayoutParams(-1, dp(52))
+                  )
+          
+                  root.addView(
+                      drawer,
+                      FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+                          setMargins(dp(12), 0, dp(12), dp(105))
+                      }
+                  )
+          
+                  ViewCompat.setStateDescription(settingsButton, "Cerrados")
+          
+                  val dock = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(22), dp(8), dp(22), dp(12))
+                      background = rounded(0xD90C0D10.toInt(), 28)
+                  }
+          
+                  thumbnail = ImageView(this).apply {
+                      scaleType = ImageView.ScaleType.FIT_CENTER
+                      background = rounded(0xFF35363B.toInt(), 14)
+                      clipToOutline = true
+                      setOnClickListener { openLastPhoto() }
+                      contentDescription = "Abrir última foto"
+                      isFocusable = true
+                  }
+                  ViewCompat.setStateDescription(thumbnail, "No hay foto reciente")
+                  dock.addView(
+                      thumbnail,
+                      LinearLayout.LayoutParams(dp(64), dp(48))
+                  )
+          
+                  dock.addView(
+                      View(this),
+                      LinearLayout.LayoutParams(0, dp(1), 1f)
+                  )
+          
+                  captureButton = TextView(this).apply {
+                      text = "●"
+                      textSize = 30f
+                      gravity = Gravity.CENTER
+                      setTextColor(0xFF17181B.toInt())
+                      background = rounded(Color.WHITE, 50)
+                      elevation = dp(4).toFloat()
+                      setOnClickListener { takePhoto() }
+                      contentDescription = "Tomar foto"
+                      isFocusable = true
+                  }
+                  ViewCompat.setStateDescription(captureButton, "Toca para tomar una foto")
+                  dock.addView(
+                      captureButton,
+                      LinearLayout.LayoutParams(dp(68), dp(68))
+                  )
+          
+                  dock.addView(
+                      View(this),
+                      LinearLayout.LayoutParams(0, dp(1), 1f)
+                  )
+          
+                  flipButton = smallButton("↻") { switchCamera() }
+                  flipButton.textSize = 24f
+                  flipButton.contentDescription = "Cambiar a cámara frontal"
+                  flipButton.isFocusable = true
+                  ViewCompat.setStateDescription(flipButton, "Cámara trasera activa")
+                  dock.addView(
+                      flipButton,
+                      LinearLayout.LayoutParams(dp(52), dp(48))
+                  )
+          
+                  root.addView(
+                      dock,
+                      FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+                          setMargins(dp(12), 0, dp(12), dp(10))
+                      }
+                  )
+          
+                  shutterOverlay = View(this).apply {
+                      setBackgroundColor(Color.BLACK)
+                      visibility = View.GONE
+                      alpha = 1f
+                      isClickable = false
+                  }
+                  root.addView(shutterOverlay, FrameLayout.LayoutParams(-1, -1))
+          
+                  setContentView(root)
+                  updateModeButtons()
+                  updatePreviewEffect()
+              }
+          
+              private fun rounded(
+                  color: Int,
+                  radiusDp: Int
+              ) = android.graphics.drawable.GradientDrawable().apply {
+                  setColor(color)
+                  cornerRadius = dp(radiusDp).toFloat()
+              }
+          
+              private fun smallButton(
+                  label: String,
+                  action: () -> Unit
+              ) = Button(this).apply {
+                  text = label
+                  isAllCaps = false
+                  textSize = 13f
+                  setTextColor(Color.WHITE)
+                  background = rounded(0xCC303238.toInt(), 18)
+                  setPadding(dp(8), 0, dp(8), 0)
+                  minHeight = dp(48)
+                  setOnClickListener { action() }
+              }
+          
+              private fun toggleDrawer() {
+                  val open = drawer.visibility != View.VISIBLE
+                  drawer.visibility = if (open) View.VISIBLE else View.GONE
+                  ViewCompat.setStateDescription(
+                      settingsButton,
+                      if (open) "Abiertos" else "Cerrados"
+                  )
+                  settingsButton.announceForAccessibility(
+                      if (open) "Controles de cámara abiertos" else "Controles de cámara cerrados"
+                  )
+              }
+          
+              private fun setMode(mode: Mode) {
+                  if (mode == Mode.LUNA) {
+                      moonMode = !moonMode
+                      if (moonMode && isFrontCamera) {
+                          isFrontCamera = false
+                          bindCamera()
+                      }
+                      if (moonMode) {
+                          moonNotice.text =
+                              "Luna: usa solo zoom y compensación EV disponibles en esta cámara. No crea cráteres ni detalle; el resultado depende del sensor, lente, enfoque y atmósfera."
+                          moonNotice.visibility = View.VISIBLE
+                          applyMoonModeSettings()
+                          moonNotice.announceForAccessibility(
+                              "Modo Luna activado. Sin detalle sintético. Se usan los límites reales de la cámara."
+                          )
+                      } else {
+                          moonNotice.visibility = View.GONE
+                          announceForAccessibility(
+                              "Modo Luna desactivado. La exposición y el zoom actuales se mantienen; ajústalos en controles."
+                          )
+                      }
+                  } else if (!selectedModes.add(mode)) {
+                      selectedModes.remove(mode)
+                  }
+                  updateModeButtons()
+                  updatePreviewEffect()
+              }
+          
+              private fun updateModeButtons() {
+                  if (!::modeRow.isInitialized) return
+                  val row = modeRow
+          
+                  for (i in 0 until row.childCount) {
+                      val button = row.getChildAt(i) as Button
+                      val mode = button.tag as Mode
+                      val selected = if (mode == Mode.LUNA) moonMode else mode in selectedModes
+                      button.background = rounded(
+                          if (selected) 0xFF805000.toInt()
+                          else 0xCC303238.toInt(),
+                          18
+                      )
+                      button.isSelected = selected
+                      ViewCompat.setStateDescription(
+                          button,
+                          if (selected) "Seleccionado" else "No seleccionado"
+                      )
+                  }
+              }
+          
+              private fun currentColorSettings(): ColorSettings {
+                  val natural =
+                      if (Mode.NATURAL in selectedModes) 1f else 0f
+                  val vivid =
+                      if (Mode.VIVIDO in selectedModes) saturation else 0f
+                  val hdr = maxOf(
+                      highlightReduction,
+                      if (Mode.HDR in selectedModes) 0.70f else 0f
+                  )
+                  val warm = Mode.CALIDO in selectedModes
+          
+                  return ColorSettings(
+                      colorStrength = saturation,
+                      naturalBalance = natural,
+                      vividStrength = vivid,
+                      hdrStrength = hdr,
+                      redWarmth = if (warm) 7f else 0f,
+                      greenWarmth = if (warm) 2f else 0f,
+                      blueWarmth = if (warm) -4f else 0f
+                  )
+              }
+          
+              private fun updatePreviewEffect() {
+                  if (!::previewView.isInitialized) return
+                  if (moonMode) {
+                      // Luna muestra la vista previa de la cámara sin el shader de color.
+                      previewView.setRenderEffect(null)
+                      return
+                  }
+                  val settings = currentColorSettings()
+          
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      try {
+                          val shader = RuntimeShader(PREVIEW_SHADER)
+                          shader.setFloatUniform(
+                              "colorStrength",
+                              settings.colorStrength
+                          )
+                          shader.setFloatUniform(
+                              "naturalBalance",
+                              settings.naturalBalance
+                          )
+                          shader.setFloatUniform(
+                              "vividStrength",
+                              settings.vividStrength
+                          )
+                          shader.setFloatUniform(
+                              "hdrStrength",
+                              settings.hdrStrength
+                          )
+                          shader.setFloatUniform(
+                              "redWarmth",
+                              settings.redWarmth / 255f
+                          )
+                          shader.setFloatUniform(
+                              "greenWarmth",
+                              settings.greenWarmth / 255f
+                          )
+                          shader.setFloatUniform(
+                              "blueWarmth",
+                              settings.blueWarmth / 255f
+                          )
+                          previewView.setRenderEffect(
+                              RenderEffect.createRuntimeShaderEffect(
+                                  shader,
+                                  "input"
+                              )
+                          )
+                      } catch (_: Exception) {
+                          previewView.setRenderEffect(null)
+                      }
+                  } else if (Build.VERSION.SDK_INT >= 31) {
+                      // En Android anterior, la cámara se ve normal en la previsualización.
+                      previewView.setRenderEffect(null)
+                  }
+              }
+          
+              private fun startCamera() {
+                  val future = ProcessCameraProvider.getInstance(this)
+                  future.addListener({
+                      try {
+                          cameraProvider = future.get()
+                          bindCamera()
+                      } catch (_: Exception) {
+                          Toast.makeText(
+                              this,
+                              "No pude iniciar la cámara.",
+                              Toast.LENGTH_LONG
+                          ).show()
+                      }
+                  }, ContextCompat.getMainExecutor(this))
+              }
+          
+              private fun bindCamera() {
+                  val provider = cameraProvider ?: return
+          
+                  try {
+                      val selector =
+                          if (isFrontCamera) CameraSelector.DEFAULT_FRONT_CAMERA
+                          else CameraSelector.DEFAULT_BACK_CAMERA
+          
+                      if (!provider.hasCamera(selector)) {
+                          isFrontCamera = false
+                          updateFlipButtonAccessibility()
+                          Toast.makeText(
+                              this,
+                              "Esa cámara no está disponible.",
+                              Toast.LENGTH_SHORT
+                          ).show()
+                          return
+                      }
+          
+                      val preview = Preview.Builder().build().also {
+                          it.setSurfaceProvider(previewView.surfaceProvider)
+                      }
+          
+                      targetRotation = orientationSensorRotation ?: previewView.display.rotation
+                      imageCapture = ImageCapture.Builder()
+                          .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                          .setTargetRotation(targetRotation)
+                          .build()
+          
+                      provider.unbindAll()
+                      camera = provider.bindToLifecycle(
+                          this,
+                          selector,
+                          preview,
+                          imageCapture
+                      )
+                      updateFlipButtonAccessibility()
+                      val zoomState = camera?.cameraInfo?.zoomState?.value
+                      val safeInitialZoom = zoomState?.minZoomRatio ?: 1f
+                      setZoomWithinReportedRange(safeInitialZoom)
+                      updateExposureLabel()
+                      if (moonMode) applyMoonModeSettings()
+                  } catch (_: Exception) {
+                      Toast.makeText(
+                          this,
+                          "Error al cambiar de cámara.",
+                          Toast.LENGTH_LONG
+                      ).show()
+                  }
+              }
+          
+              private fun switchCamera() {
+                  isFrontCamera = !isFrontCamera
+                  updateFlipButtonAccessibility()
+                  bindCamera()
+              }
+          
+              private fun updateFlipButtonAccessibility() {
+                  if (!::flipButton.isInitialized) return
+                  flipButton.contentDescription =
+                      if (isFrontCamera) "Cambiar a cámara trasera"
+                      else "Cambiar a cámara frontal"
+                  flipButton.isEnabled = !moonMode
+                  ViewCompat.setStateDescription(
+                      flipButton,
+                      if (isFrontCamera) "Cámara frontal activa" else "Cámara trasera activa"
+                  )
+              }
+          
+              private fun changeExposure(delta: Int) {
+                  val active = camera ?: return
+                  val state = active.cameraInfo.exposureState
+          
+                  if (!state.isExposureCompensationSupported) {
+                      Toast.makeText(
+                          this,
+                          "Este teléfono no permite ajustar EV desde la app.",
+                          Toast.LENGTH_SHORT
+                      ).show()
+                      return
+                  }
+          
+                  val stepEv = state.exposureCompensationStep.toDouble()
+                  if (stepEv <= 0.0) return
+                  val indexesPerEv = (1.0 / stepEv).roundToInt().coerceAtLeast(1)
+                  val target = (state.exposureCompensationIndex + delta * indexesPerEv)
+                      .coerceIn(
+                          state.exposureCompensationRange.lower,
+                          state.exposureCompensationRange.upper
+                      )
+                  active.cameraControl.setExposureCompensationIndex(target).addListener(
+                      { updateExposureLabel() },
+                      ContextCompat.getMainExecutor(this)
+                  )
+                  exposureLabel.announceForAccessibility(
+                      "Solicitando compensación de exposición dentro del rango de la cámara"
+                  )
+              }
+          
+              private fun setZoomWithinReportedRange(requestedRatio: Float): Float? {
+                  val active = camera ?: return null
+                  val state = active.cameraInfo.zoomState.value ?: return null
+                  val minZoom = state.minZoomRatio
+                  val maxZoom = state.maxZoomRatio
+                  if (minZoom <= 0f || maxZoom < minZoom) return null
+                  val safeRatio = requestedRatio.coerceIn(minZoom, maxZoom)
+                  currentZoom = safeRatio
+                  active.cameraControl.setZoomRatio(safeRatio)
+                  renderZoomLabel(safeRatio, minZoom, maxZoom)
+                  return safeRatio
+              }
+          
+              private fun renderZoomLabel(ratio: Float, minZoom: Float, maxZoom: Float) {
+                  zoomLabel.text = "Zoom %.1f× · rango %.1f–%.1f×".format(
+                      Locale.US, ratio, minZoom, maxZoom
+                  )
+                  val progress = if (maxZoom > minZoom) {
+                      (((ratio - minZoom) / (maxZoom - minZoom)) * 100f).roundToInt()
+                  } else 0
+                  if (zoomBar.progress != progress) zoomBar.progress = progress
+                  ViewCompat.setStateDescription(
+                      zoomBar,
+                      "%.1f aumentos; rango informado %.1f a %.1f".format(
+                          Locale.US, ratio, minZoom, maxZoom
+                      )
+                  )
+              }
+          
+              private fun updateExposureLabel() {
+                  val state = camera?.cameraInfo?.exposureState ?: run {
+                      exposureLabel.text = "Exposición: cámara no disponible"
+                      return
+                  }
+                  if (!state.isExposureCompensationSupported) {
+                      exposureLabel.text = "Compensación EV no disponible en esta cámara"
+                      return
+                  }
+                  val stepEv = state.exposureCompensationStep.toDouble()
+                  val index = state.exposureCompensationIndex
+                  val minEv = state.exposureCompensationRange.lower * stepEv
+                  val maxEv = state.exposureCompensationRange.upper * stepEv
+                  val currentEv = index * stepEv
+                  exposureLabel.text = "Exposición %.1f EV · rango %.1f a %.1f".format(
+                      Locale.US, currentEv, minEv, maxEv
+                  )
+                  ViewCompat.setStateDescription(exposureLabel, "Exposición actual %.1f EV; rango %.1f a %.1f EV".format(
+                      Locale.US, currentEv, minEv, maxEv
+                  ))
+              }
+          
+              private fun applyMoonModeSettings() {
+                  val active = camera ?: run {
+                      moonNotice.text = "Luna: esperando que la cámara esté lista. No se añadirá detalle sintético."
+                      return
+                  }
+          
+                  val details = mutableListOf<String>()
+                  val exposure = active.cameraInfo.exposureState
+                  if (exposure.isExposureCompensationSupported) {
+                      val stepEv = exposure.exposureCompensationStep.toDouble()
+                      if (stepEv > 0.0) {
+                          val range = exposure.exposureCompensationRange
+                          val requestedIndex = (-2.0 / stepEv).roundToInt()
+                              .coerceIn(range.lower, range.upper)
+                          val actualEv = requestedIndex * stepEv
+                          active.cameraControl.setExposureCompensationIndex(requestedIndex).addListener(
+                              { updateExposureLabel() },
+                              ContextCompat.getMainExecutor(this)
+                          )
+                          details += "EV %.1f".format(Locale.US, actualEv)
+                          updateExposureLabel()
+                      }
+                  } else {
+                      details += "EV automático (no compatible)"
+                  }
+          
+                  val zoomState = active.cameraInfo.zoomState.value
+                  if (zoomState != null) {
+                      val appliedZoom = setZoomWithinReportedRange(zoomState.maxZoomRatio)
+                      if (appliedZoom != null) {
+                          details += "zoom %.1f× (máx. informado %.1f×)".format(
+                              Locale.US, appliedZoom, zoomState.maxZoomRatio
+                          )
+                      }
+                  } else {
+                      details += "zoom de cámara no disponible"
+                  }
+          
+                  moonNotice.text =
+                      "Luna: ${details.joinToString(" · ")}. Sin cráteres ni detalle generado; el resultado depende del equipo, el enfoque y el cielo."
+              }
+          
+              private fun flashScreen() {
+                  shutterOverlay.animate().cancel()
+                  shutterOverlay.alpha = 1f
+                  shutterOverlay.visibility = View.VISIBLE
+          
+                  shutterOverlay.postDelayed({
+                      if (isFinishing || isDestroyed) return@postDelayed
+          
+                      shutterOverlay.animate()
+                          .alpha(0f)
+                          .setDuration(380)
+                          .withEndAction {
+                              shutterOverlay.visibility = View.GONE
+                              shutterOverlay.alpha = 1f
+                          }
+                          .start()
+                  }, 120)
+              }
+          
+              private fun takePhoto() {
+                  val capture = imageCapture ?: run {
+                      Toast.makeText(
+                          this,
+                          "La cámara todavía está iniciando.",
+                          Toast.LENGTH_SHORT
+                      ).show()
+                      return
+                  }
+          
+                  if (orientationSensorRotation == null) {
+                      targetRotation = previewView.display.rotation
+                  }
+                  capture.targetRotation = targetRotation
+                  ViewCompat.setStateDescription(captureButton, "Tomando foto")
+                  flashScreen()
+                  val moonCapture = moonMode
+                  val photoSettings = if (moonCapture) null else currentColorSettings()
+          
+                  capture.takePicture(
+                      cameraExecutor,
+                      object : ImageCapture.OnImageCapturedCallback() {
+                          override fun onCaptureSuccess(image: ImageProxy) {
+                              var bitmap: Bitmap? = null
+          
+                              try {
+                                  val buffer = image.planes[0].buffer
+                                  val bytes = ByteArray(buffer.remaining())
+                                  buffer.get(bytes)
+          
+                                  bitmap = BitmapFactory.decodeByteArray(
+                                      bytes,
+                                      0,
+                                      bytes.size,
+                                      BitmapFactory.Options().apply {
+                                          inPreferredConfig = Bitmap.Config.ARGB_8888
+                                          inMutable = true
+                                      }
+                                  ) ?: throw IllegalStateException(
+                                      "No se pudo leer la imagen"
+                                  )
+          
+                                  if (image.imageInfo.rotationDegrees != 0) {
+                                      val matrix = Matrix().apply {
+                                          postRotate(
+                                              image.imageInfo.rotationDegrees.toFloat()
+                                          )
+                                      }
+          
+                                      val rotated = Bitmap.createBitmap(
+                                          bitmap,
+                                          0,
+                                          0,
+                                          bitmap.width,
+                                          bitmap.height,
+                                          matrix,
+                                          true
+                                      )
+          
+                                      if (rotated !== bitmap) {
+                                          bitmap.recycle()
+                                      }
+          
+                                      bitmap = if (rotated.isMutable) {
+                                          rotated
+                                      } else {
+                                          rotated.copy(
+                                              Bitmap.Config.ARGB_8888,
+                                              true
+                                          ).also {
+                                              rotated.recycle()
+                                          } ?: throw IllegalStateException(
+                                              "No se pudo girar la foto"
+                                          )
+                                      }
+                                  }
+          
+                                  // In lunar mode, save the camera image without the app's color/tone effects.
+                                  if (photoSettings != null) enhance(bitmap!!, photoSettings)
+                                  val uri = saveImage(bitmap!!)
+          
+                                  runOnUiThread {
+                                      if (uri != null) {
+                                          lastPhoto = uri
+                                          thumbnail.setImageURI(uri)
+                                          val photoOrientation =
+                                              if (bitmap!!.width >= bitmap!!.height) "horizontal" else "vertical"
+                                          thumbnail.contentDescription =
+                                              "Abrir última foto en orientación $photoOrientation"
+                                          ViewCompat.setStateDescription(
+                                              thumbnail,
+                                              "Foto lista para abrir en orientación $photoOrientation"
+                                          )
+                                          ViewCompat.setStateDescription(
+                                              captureButton,
+                                              "Foto guardada; toca para tomar otra"
+                                          )
+                                          Toast.makeText(
+                                              this@MainActivity,
+                                              if (moonCapture)
+                                                  "Foto lunar guardada sin detalle sintético"
+                                              else "Foto guardada en Pictures/PokeCam",
+                                              Toast.LENGTH_SHORT
+                                          ).show()
+                                      } else {
+                                          ViewCompat.setStateDescription(
+                                              captureButton,
+                                              "No se pudo guardar; listo para intentar de nuevo"
+                                          )
+                                          Toast.makeText(
+                                              this@MainActivity,
+                                              "No se pudo guardar la foto.",
+                                              Toast.LENGTH_SHORT
+                                          ).show()
+                                      }
+                                  }
+                              } catch (_: Exception) {
+                                  runOnUiThread {
+                                      Toast.makeText(
+                                          this@MainActivity,
+                                          "No se pudo procesar la foto.",
+                                          Toast.LENGTH_SHORT
+                                      ).show()
+                                  }
+                              } catch (_: OutOfMemoryError) {
+                                  runOnUiThread {
+                                      Toast.makeText(
+                                          this@MainActivity,
+                                          "La foto es demasiado grande para procesarla.",
+                                          Toast.LENGTH_LONG
+                                      ).show()
+                                  }
+                              } finally {
+                                  bitmap?.let {
+                                      if (!it.isRecycled) it.recycle()
+                                  }
+                                  image.close()
+                              }
+                          }
+          
+                          override fun onError(exception: ImageCaptureException) {
+                              runOnUiThread {
+                                  ViewCompat.setStateDescription(
+                                      captureButton,
+                                      "No se pudo tomar; listo para intentar de nuevo"
+                                  )
+                                  Toast.makeText(
+                                      this@MainActivity,
+                                      "No se pudo tomar la foto.",
+                                      Toast.LENGTH_SHORT
+                                  ).show()
+                              }
+                          }
+                      }
+                  )
+              }
+          
+              private fun enhance(bitmap: Bitmap, settings: ColorSettings) {
+                  val width = bitmap.width
+                  val height = bitmap.height
+                  if (width <= 0 || height <= 0) return
+                  val row = IntArray(width)
+          
+                  for (y in 0 until height) {
+                      bitmap.getPixels(row, 0, width, 0, y, width, 1)
+          
+                      for (x in row.indices) {
+                          val color = row[x]
+                          val r0 = Color.red(color) / 255f
+                          val g0 = Color.green(color) / 255f
+                          val b0 = Color.blue(color) / 255f
+          
+                          val luma = (
+                              0.213f * r0 +
+                              0.715f * g0 +
+                              0.072f * b0
+                          ).coerceIn(0f, 1f)
+          
+                          val cr = r0 - luma
+                          val cg = g0 - luma
+                          val cb = b0 - luma
+                          val chroma = maxOf(
+                              kotlin.math.abs(cr),
+                              kotlin.math.abs(cg),
+                              kotlin.math.abs(cb)
+                          )
+          
+                          // Natural suaviza los colores que ya son muy fuertes.
+                          // Vívido potencia más los colores apagados que los intensos.
+                          val alreadyStrong = smoothStep(0.10f, 0.48f, chroma)
+                          val naturalScale =
+                              1f - settings.naturalBalance * 0.12f * alreadyStrong
+                          val vividScale =
+                              1f + settings.vividStrength * 0.38f *
+                              (1f - alreadyStrong * 0.72f)
+                          val colorScale = naturalScale * vividScale
+          
+                          var r = luma + cr * colorScale +
+                              settings.redWarmth / 255f
+                          var g = luma + cg * colorScale +
+                              settings.greenWarmth / 255f
+                          var b = luma + cb * colorScale +
+                              settings.blueWarmth / 255f
+          
+                          // Comprime el color al límite RGB sin cambiar bruscamente el tono.
+                          val outLuma = (
+                              0.213f * r +
+                              0.715f * g +
+                              0.072f * b
+                          ).coerceIn(0f, 1f)
+          
+                          val outCr = r - outLuma
+                          val outCg = g - outLuma
+                          val outCb = b - outLuma
+                          var gamutScale = 1f
+          
+                          fun limitChroma(value: Float) {
+                              if (value > 0f) {
+                                  gamutScale = min(
+                                      gamutScale,
+                                      (1f - outLuma) / value
+                                  )
+                              } else if (value < 0f) {
+                                  gamutScale = min(
+                                      gamutScale,
+                                      (0f - outLuma) / value
+                                  )
+                              }
+                          }
+          
+                          limitChroma(outCr)
+                          limitChroma(outCg)
+                          limitChroma(outCb)
+                          gamutScale = gamutScale.coerceIn(0f, 1f)
+          
+                          r = outLuma + outCr * gamutScale
+                          g = outLuma + outCg * gamutScale
+                          b = outLuma + outCb * gamutScale
+          
+                          // Curva tonal de una toma; no recupera datos perdidos por el sensor.
+                          val y1 = (
+                              0.213f * r +
+                              0.715f * g +
+                              0.072f * b
+                          ).coerceIn(0f, 1f)
+          
+                          val shadowMask =
+                              1f - smoothStep(0.05f, 0.55f, y1)
+                          val highlightMask =
+                              smoothStep(0.55f, 0.98f, y1)
+          
+                          val shadowLift =
+                              (1f - y1) * 0.10f *
+                              settings.hdrStrength * shadowMask
+          
+                          val highlightRollOff =
+                              maxOf(y1 - 0.68f, 0f) *
+                              0.72f * settings.hdrStrength * highlightMask
+          
+                          val mappedY = (
+                              y1 + shadowLift - highlightRollOff
+                          ).coerceIn(0f, 1f)
+          
+                          val toneScale =
+                              if (y1 > 0.001f) mappedY / y1 else 1f
+          
+                          r = (r * toneScale).coerceIn(0f, 1f)
+                          g = (g * toneScale).coerceIn(0f, 1f)
+                          b = (b * toneScale).coerceIn(0f, 1f)
+          
+                          row[x] = Color.argb(
+                              Color.alpha(color),
+                              (r * 255f).toInt().coerceIn(0, 255),
+                              (g * 255f).toInt().coerceIn(0, 255),
+                              (b * 255f).toInt().coerceIn(0, 255)
+                          )
+                      }
+          
+                      bitmap.setPixels(row, 0, width, 0, y, width, 1)
+                  }
+              }
+          
+              private fun smoothStep(
+                  edge0: Float,
+                  edge1: Float,
+                  value: Float
+              ): Float {
+                  val t = (
+                      (value - edge0) / (edge1 - edge0)
+                  ).coerceIn(0f, 1f)
+          
+                  return t * t * (3f - 2f * t)
+              }
+          
+              private fun saveImage(bitmap: Bitmap): Uri? {
+                  val values = ContentValues().apply {
+                      put(
+                          MediaStore.Images.Media.DISPLAY_NAME,
+                          "PokeCam_${
+                              SimpleDateFormat(
+                                  "yyyyMMdd_HHmmss",
+                                  Locale.US
+                              ).format(Date())
+                          }.jpg"
+                      )
+                      put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+          
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          put(
+                              MediaStore.Images.Media.RELATIVE_PATH,
+                              "Pictures/PokeCam"
+                          )
+                      }
+                  }
+          
+                  val uri = contentResolver.insert(
+                      MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                      values
+                  ) ?: return null
+          
+                  val stream = contentResolver.openOutputStream(uri)
+                  if (stream == null) {
+                      contentResolver.delete(uri, null, null)
+                      return null
+                  }
+          
+                  val ok = try {
+                      stream.use {
+                          bitmap.compress(Bitmap.CompressFormat.JPEG, 96, it)
+                      }
+                  } catch (_: Exception) {
+                      false
+                  }
+          
+                  if (!ok) {
+                      contentResolver.delete(uri, null, null)
+                      return null
+                  }
+          
+                  return uri
+              }
+          
+              private fun openLastPhoto() {
+                  val uri = lastPhoto ?: run {
+                      Toast.makeText(
+                          this,
+                          "Toma una foto para verla aquí.",
+                          Toast.LENGTH_SHORT
+                      ).show()
+                      return
+                  }
+          
+                  try {
+                      startActivity(
+                          Intent(Intent.ACTION_VIEW)
+                              .setDataAndType(uri, "image/*")
+                              .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      )
+                  } catch (_: Exception) {
+                      Toast.makeText(
+                          this,
+                          "No hay una app para abrir la foto.",
+                          Toast.LENGTH_SHORT
+                      ).show()
+                  }
+              }
+          
+              private companion object {
+                  const val PREVIEW_SHADER = """
+                      uniform shader input;
+                      uniform float colorStrength;
+                      uniform float naturalBalance;
+                      uniform float vividStrength;
+                      uniform float hdrStrength;
+                      uniform float redWarmth;
+                      uniform float greenWarmth;
+                      uniform float blueWarmth;
+          
+                      half4 main(float2 p) {
+                          half4 color = input.eval(p);
+                          float3 rgb = float3(color.r, color.g, color.b);
+                          float y = clamp(
+                              dot(rgb, float3(0.213, 0.715, 0.072)),
+                              0.0,
+                              1.0
+                          );
+                          float3 chroma = rgb - float3(y);
+                          float amount = max(
+                              max(abs(chroma.r), abs(chroma.g)),
+                              abs(chroma.b)
+                          );
+                          float alreadyStrong = smoothstep(0.10, 0.48, amount);
+                          float naturalScale =
+                              1.0 - naturalBalance * 0.12 * alreadyStrong;
+                          float vividScale =
+                              1.0 + vividStrength * colorStrength * 0.38 *
+                              (1.0 - alreadyStrong * 0.72);
+          
+                          rgb = float3(y) + chroma * naturalScale * vividScale;
+                          rgb += float3(redWarmth, greenWarmth, blueWarmth);
+          
+                          float lum = clamp(
+                              dot(rgb, float3(0.213, 0.715, 0.072)),
+                              0.0,
+                              1.0
+                          );
+                          float shadowMask =
+                              1.0 - smoothstep(0.05, 0.55, lum);
+                          float highlightMask =
+                              smoothstep(0.55, 0.98, lum);
+          
+                          float shadowLift =
+                              (1.0 - lum) * 0.10 * hdrStrength * shadowMask;
+                          float highlightRollOff =
+                              max(lum - 0.68, 0.0) *
+                              0.72 * hdrStrength * highlightMask;
+          
+                          float mappedLum = clamp(
+                              lum + shadowLift - highlightRollOff,
+                              0.0,
+                              1.0
+                          );
+          
+                          rgb *= mappedLum / max(lum, 0.001);
+                          return half4(clamp(rgb, 0.0, 1.0), color.a);
+                      }
+                  """
+              }
+          
+              private fun dp(value: Int): Int =
+                  (value * resources.displayMetrics.density).toInt()
+          
+              override fun onStart() {
+                  super.onStart()
+                  if (::previewView.isInitialized) {
+                      targetRotation = previewView.display.rotation
+                      imageCapture?.targetRotation = targetRotation
+                  }
+                  if (orientationListener.canDetectOrientation()) {
+                      orientationListener.enable()
+                  }
+              }
+          
+              override fun onStop() {
+                  orientationListener.disable()
+                  super.onStop()
+              }
+          
+              override fun onDestroy() {
+                  super.onDestroy()
+                  if (::cameraExecutor.isInitialized) {
+                      cameraExecutor.shutdown()
+                  }
+              }
+          }
+          KOTLIN
+
+      - name: Ajustar compatibilidad de Java y Kotlin
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("source/PokeCam/app/build.gradle.kts")
+          s = p.read_text()
+
+          if "compileOptions {" not in s:
+              block = """    compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+          """
+              s = s.replace("android {\n", "android {\n" + block, 1)
+              p.write_text(s)
+          PY
+
+      - name: Compilar APK de prueba
+        run: ./gradlew assembleDebug --no-daemon
+        working-directory: source/PokeCam
+
+      - name: Guardar el APK como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: PokeCam-Android
+          path: source/PokeCam/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
