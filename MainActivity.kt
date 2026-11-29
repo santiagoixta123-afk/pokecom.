@@ -789,10 +789,18 @@ class MainActivity : AppCompatActivity() {
                 val g = Color.green(color).toFloat()
                 val b = Color.blue(color).toFloat()
                 val gray = 0.213f * r + 0.715f * g + 0.072f * b
+                val luma = (gray / 255f).coerceIn(0f, 1f)
+                // Keep saturation gains away from near-black and near-white so neutrals don't clip or disappear.
+                val chromaGuard = smoothStep(0.015f, 0.12f, luma) *
+                    (1f - smoothStep(0.84f, 0.995f, luma))
+                val effectiveSaturation = 1f + (sat - 1f) * chromaGuard
+                val warmthGuard = smoothStep(2f, 18f, maxOf(r, g, b) - minOf(r, g, b))
+                // Lift only retained shadow detail; equal RGB offset keeps neutral shadows neutral.
+                val shadowLift = (1f - smoothStep(0.025f, 0.38f, luma)) * 10f
 
-                val nr = (gray + (r - gray) * sat) * contrast + contrastOffset + settings.redWarmth
-                val ng = (gray + (g - gray) * sat) * contrast + contrastOffset + settings.greenWarmth
-                var nb = (gray + (b - gray) * sat) * contrast + contrastOffset + settings.blueWarmth
+                val nr = (gray + (r - gray) * effectiveSaturation) * contrast + contrastOffset + shadowLift + settings.redWarmth * warmthGuard
+                val ng = (gray + (g - gray) * effectiveSaturation) * contrast + contrastOffset + shadowLift + settings.greenWarmth * warmthGuard
+                val nb = (gray + (b - gray) * effectiveSaturation) * contrast + contrastOffset + shadowLift + settings.blueWarmth * warmthGuard
 
                 val adjustedRed = nr.toInt().coerceIn(0, 255)
                 val adjustedGreen = ng.toInt().coerceIn(0, 255)
@@ -807,6 +815,11 @@ class MainActivity : AppCompatActivity() {
             }
             bitmap.setPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1)
         }
+    }
+
+    private fun smoothStep(edge0: Float, edge1: Float, value: Float): Float {
+        val t = ((value - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
     }
 
     private fun saveImage(bitmap: Bitmap): Uri? {
@@ -867,9 +880,15 @@ class MainActivity : AppCompatActivity() {
                 half4 color = input.eval(p);
                 float3 rgb = float3(color.r, color.g, color.b);
                 float gray = dot(rgb, float3(0.213, 0.715, 0.072));
-                rgb = float3(gray) + (rgb - float3(gray)) * saturation;
+                float chromaGuard = smoothstep(0.015, 0.12, gray) * (1.0 - smoothstep(0.84, 0.995, gray));
+                float effectiveSaturation = 1.0 + (saturation - 1.0) * chromaGuard;
+                float3 chroma = rgb - float3(min(rgb.r, min(rgb.g, rgb.b)));
+                float warmthGuard = smoothstep(2.0 / 255.0, 18.0 / 255.0, max(chroma.r, max(chroma.g, chroma.b)));
+                rgb = float3(gray) + (rgb - float3(gray)) * effectiveSaturation;
                 rgb = (rgb - float3(0.5)) * contrast + float3(0.5);
-                rgb += float3(redWarmth, greenWarmth, blueWarmth);
+                float shadowLift = (10.0 / 255.0) * (1.0 - smoothstep(0.025, 0.38, gray));
+                rgb += float3(shadowLift);
+                rgb += float3(redWarmth, greenWarmth, blueWarmth) * warmthGuard;
                 return half4(clamp(rgb, 0.0, 1.0), color.a);
             }
         """
