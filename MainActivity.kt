@@ -58,12 +58,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var saturationLabel: TextView
     private lateinit var zoomLabel: TextView
     private lateinit var focusStatus: TextView
+    private lateinit var resolutionButton: Button
+    private lateinit var resolutionLabel: TextView
     private lateinit var focusMarkerLayer: FrameLayout
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var isFrontCamera = false
     private var currentZoom = 1f
+    private var useHighestResolution = true
     // Start close to the unprocessed camera image; the optional slider adds strength.
     private var saturation = 1f
     private var highlightReduction = 0f
@@ -73,7 +76,7 @@ class MainActivity : AppCompatActivity() {
     private data class FocusPoint(val x: Float, val y: Float)
 
     private enum class Mode(val label: String) {
-        NATURAL("Natural"), SATURADO("Saturado"), CALIDO("Cálido")
+        NATURAL("Natural"), VIVO("Vivo suave"), CINE("Cine/Bonito")
     }
 
     private data class ColorSettings(
@@ -206,8 +209,30 @@ class MainActivity : AppCompatActivity() {
         }
         drawer.addView(modeRow, LinearLayout.LayoutParams(-1, dp(44)))
 
+        val resolutionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
+        resolutionButton = smallButton("Resolución: Alta") { 
+            useHighestResolution = !useHighestResolution
+            resolutionButton.text = if (useHighestResolution) "Resolución: Alta" else "Resolución: Auto"
+            bindCamera()
+        }.apply {
+            textSize = 12f
+            contentDescription = "Alternar entre resolución automática y la mayor resolución que admita la cámara"
+        }
+        resolutionRow.addView(resolutionButton, LinearLayout.LayoutParams(-1, dp(36)))
+        resolutionLabel = TextView(this).apply {
+            text = "Salida real: consultando cámara…"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            gravity = Gravity.CENTER
+        }
+        resolutionRow.addView(resolutionLabel, LinearLayout.LayoutParams(-1, dp(22)))
+        drawer.addView(resolutionRow, LinearLayout.LayoutParams(-1, dp(60)))
+
         saturationLabel = TextView(this).apply {
-            text = "Intensidad de saturación 100%"
+            text = "Ajuste manual de saturación 100%"
             setTextColor(Color.WHITE)
             textSize = 13f
             gravity = Gravity.CENTER
@@ -220,7 +245,7 @@ class MainActivity : AppCompatActivity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     saturation = 1f + progress / 100f * 1.5f
-                    saturationLabel.text = "Intensidad de saturación $progress%"
+                    saturationLabel.text = "Ajuste manual de saturación $progress%"
                     updatePreviewEffect()
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
@@ -367,7 +392,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setMode(mode: Mode) {
-        if (!selectedModes.add(mode)) selectedModes.remove(mode)
+        selectedModes.clear()
+        selectedModes.add(mode)
         updateModeButtons()
         updatePreviewEffect()
     }
@@ -391,17 +417,27 @@ class MainActivity : AppCompatActivity() {
         var redWarmth = 0f
         var greenWarmth = 0f
         var blueWarmth = 0f
-        if (Mode.NATURAL in selectedModes) {
-            sat *= 1.08f
-            contrast *= 1.04f
+        when {
+            Mode.NATURAL in selectedModes -> {
+                // Keep the previous Natural look as the neutral/normal baseline.
+                sat = 1.08f
+                contrast = 1.04f
+            }
+            Mode.VIVO in selectedModes -> {
+                // Gently richer color, deliberately restrained.
+                sat = 1.16f
+                contrast = 1.05f
+            }
+            Mode.CINE in selectedModes -> {
+                // A touch more contrast and warm tone without a strong saturation boost.
+                sat = 1.10f
+                contrast = 1.09f
+                redWarmth = 2f
+                greenWarmth = 0.5f
+                blueWarmth = -1f
+            }
         }
-        if (Mode.SATURADO in selectedModes) sat *= saturation
-        if (Mode.CALIDO in selectedModes) {
-            sat *= 1.06f
-            redWarmth += 7f
-            greenWarmth += 2f
-            blueWarmth -= 4f
-        }
+        sat *= saturation
         return ColorSettings(sat, contrast, redWarmth, greenWarmth, blueWarmth, highlightReduction)
     }
 
@@ -513,12 +549,23 @@ class MainActivity : AppCompatActivity() {
             val preview = Preview.Builder().build().also {
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
-            imageCapture = ImageCapture.Builder()
+            val captureBuilder = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .setTargetRotation(previewView.display.rotation)
-                .build()
+            if (useHighestResolution) {
+                // CameraX chooses the highest size advertised as supported by this camera/use case.
+                captureBuilder.setResolutionSelector(
+                    androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            androidx.camera.core.resolutionselector.ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY
+                        )
+                        .build()
+                )
+            }
+            imageCapture = captureBuilder.build()
             provider.unbindAll()
             camera = provider.bindToLifecycle(this, selector, preview, imageCapture)
+            updateResolutionLabel()
             currentZoom = 1f
             camera?.cameraControl?.setZoomRatio(1f)
             previewView.post { updatePreviewEffect() }
@@ -559,6 +606,17 @@ class MainActivity : AppCompatActivity() {
         }, 120)
     }
 
+
+    private fun updateResolutionLabel() {
+        val actual = imageCapture?.resolutionInfo?.resolution
+        resolutionLabel.text = if (actual != null) {
+            val mp = actual.width.toLong() * actual.height.toLong() / 1_000_000.0
+            "Salida real: %.1f MP · %d×%d".format(Locale.US, mp, actual.width, actual.height)
+        } else {
+            "Salida real: tamaño no informado por CameraX"
+        }
+        resolutionButton.text = if (useHighestResolution) "Resolución: Alta (máxima admitida)" else "Resolución: Auto"
+    }
 
     private fun updateFocusStatus(message: String? = null) {
         if (!::focusStatus.isInitialized) return
