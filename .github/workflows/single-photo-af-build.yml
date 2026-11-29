@@ -18,7 +18,7 @@ jobs:
       - name: Verify isolated branch, source hash and single-capture behavior
         env:
           BASE_COMMIT: 4fe9d7819d1c5ddd1f61e7c11571ff26390f0a4b
-          EXPECTED_SOURCE_SHA256: 32a448bdec77c265283fb39fc210c4ee6da344df1ac218d1e95f544735f156fc
+          EXPECTED_SOURCE_SHA256: 54b046a246eff2a0f43cf357f726512a0b619eea3d8f3c33a0dd14e326c006ab
         run: |
           test "$GITHUB_REF_NAME" = "single-photo-two-point-focus-2026"
           test "$(sha256sum MainActivity.kt | cut -d' ' -f1)" = "$EXPECTED_SOURCE_SHA256"
@@ -46,6 +46,8 @@ jobs:
           yes | sdkmanager --licenses
           sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
       - name: Extract Project 2 source and apply pinned activity
+        env:
+          EXPECTED_SOURCE_SHA256: 54b046a246eff2a0f43cf357f726512a0b619eea3d8f3c33a0dd14e326c006ab
         run: |
           test -f 'PokeCam-Codigo-Android (1).zip'
           mkdir -p source
