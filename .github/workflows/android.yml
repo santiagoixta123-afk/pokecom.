@@ -616,7 +616,7 @@ jobs:
                           )
                       } else {
                           moonNotice.visibility = View.GONE
-                          announceForAccessibility(
+                          settingsButton.announceForAccessibility(
                               "Modo Luna desactivado. La exposición y el zoom actuales se mantienen; ajústalos en controles."
                           )
                       }
