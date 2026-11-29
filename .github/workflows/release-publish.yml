@@ -1,0 +1,78 @@
+name: Publish PokeCam focus-stack prerelease
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the exact requested app commit
+        uses: actions/checkout@v4
+        with:
+          ref: 3d0bdaef98bff01a9334cee9f9f6dae1a5bbf078
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: 15859902
+
+      - name: Install Android SDK 35
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Extract and apply the checked-in Project 2 activity
+        run: |
+          test -f 'PokeCam-Codigo-Android (1).zip'
+          mkdir -p source
+          unzip -q 'PokeCam-Codigo-Android (1).zip' -d source
+          test -f source/PokeCam/gradlew
+          cp MainActivity.kt source/PokeCam/app/src/main/java/com/sandtrux/pokecam/MainActivity.kt
+          chmod +x source/PokeCam/gradlew
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('source/PokeCam/app/build.gradle.kts')
+          s = p.read_text()
+          if 'compileOptions {' not in s:
+              block = '''    compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+          '''
+              s = s.replace('android {\n', 'android {\n' + block, 1)
+              p.write_text(s)
+          PY
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --no-daemon
+        working-directory: source/PokeCam
+
+      - name: Name and hash APK asset
+        run: |
+          cp source/PokeCam/app/build/outputs/apk/debug/app-debug.apk PokeCam-focus-stack-controls-2026-debug.apk
+          sha256sum PokeCam-focus-stack-controls-2026-debug.apk
+
+      - name: Create prerelease on the exact app commit
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pokecom-focus-stack-controls-2026-prerelease
+          target_commitish: 3d0bdaef98bff01a9334cee9f9f6dae1a5bbf078
+          name: PokeCam focus-stack controls (pre-release)
+          prerelease: true
+          files: PokeCam-focus-stack-controls-2026-debug.apk
+          body: |
+            Built from app commit 3d0bdaef98bff01a9334cee9f9f6dae1a5bbf078. This is a debug APK; CI success is not device validation.
+
+            The focus-stack operation takes two captures at two target distances (near and far). Results are scene-dependent and may fail. Photos still need to be compared on a phone; no visual fix is claimed here.
+
+            Not verified on a Galaxy A36. Play Protect status is unknown. If Android or Play Protect flags this APK, do not bypass or disable the warning.
+          generate_release_notes: false
